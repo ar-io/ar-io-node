@@ -16,6 +16,7 @@ import { db, signatureStore, ownerStore } from '../system.js';
 import log from '../log.js';
 import { ParquetExporter } from '../workers/parquet-exporter.js';
 import { DATA_PATH_REGEX } from '../constants.js';
+import { isAdminBearer } from '../lib/admin-auth.js';
 import { isEmptyString } from '../lib/string.js';
 import { isValidDataId, sanityCheckTx } from '../lib/validation.js';
 import { fromB64Url, toB64Url } from '../lib/encoding.js';
@@ -392,7 +393,7 @@ function getGatewayPeers() {
 // Only allow access to admin routes if the bearer token matches the admin api key
 arIoRouter.use('/ar-io/admin', (req, res, next) => {
   setNoStore(res);
-  if (req.headers.authorization === `Bearer ${config.ADMIN_API_KEY}`) {
+  if (isAdminBearer(req.headers.authorization, config.ADMIN_API_KEY)) {
     next();
   } else {
     res.status(401).send('Unauthorized');
