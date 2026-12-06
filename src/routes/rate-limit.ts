@@ -11,6 +11,7 @@ import { Logger } from 'winston';
 import { RateLimiter } from '../limiter/types.js';
 import { PaymentProcessor } from '../payments/types.js';
 import { processPaymentAndTopUp } from '../payments/payment-processor-utils.js';
+import { isAdminBearer } from '../lib/admin-auth.js';
 import { isValidIpFormat } from '../lib/ip-utils.js';
 import * as config from '../config.js';
 
@@ -173,8 +174,10 @@ export function createRateLimitRouter({
 
         // Check for x402 payment header
         const hasPayment = req.headers['x-payment'] !== undefined;
-        const isAdmin =
-          req.headers.authorization === `Bearer ${config.ADMIN_API_KEY}`;
+        const isAdmin = isAdminBearer(
+          req.headers.authorization,
+          config.ADMIN_API_KEY,
+        );
 
         if (!hasPayment && !isAdmin) {
           res.status(401).json({
@@ -354,8 +357,10 @@ export function createRateLimitRouter({
 
         // Check for x402 payment header
         const hasPayment = req.headers['x-payment'] !== undefined;
-        const isAdmin =
-          req.headers.authorization === `Bearer ${config.ADMIN_API_KEY}`;
+        const isAdmin = isAdminBearer(
+          req.headers.authorization,
+          config.ADMIN_API_KEY,
+        );
 
         if (!hasPayment && !isAdmin) {
           res.status(401).json({
