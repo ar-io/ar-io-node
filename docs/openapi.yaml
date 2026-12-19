@@ -807,7 +807,8 @@ paths:
 
         With `OFFSETS_REMOTE_LOOKUP_ENABLED=true`, an ID nothing on this node
         places is then looked up in its `peers` root TX source
-        (`PEERS_ROOT_TX_URLS`; Turbo and remote CDB64 are never asked) for a
+        (`PEERS_ROOT_TX_URLS`, with `peers` listed in `ROOT_TX_LOOKUP_ORDER`;
+        Turbo and remote CDB64 are never asked) for a
         hint naming its root. The node finds the item in that
         root's own bundle index, read from Arweave chunks, and answers only
         once the item's ANS-104 signature verifies over its full contents;

@@ -355,9 +355,20 @@ export class VerifiedItemLocator {
             entryId === ctx.id &&
             (targetItem === undefined || targetItem === itemOffset)
           ) {
-            // The item itself: never descended into, even when a bundle.
+            // The item itself, tried first. Nested bundles are only walked
+            // when no candidate verifies, so a verified item is never
+            // descended into; one that fails may be a container mislabeled
+            // with the item's ID, so it is still a bundle to descend into
+            // (its nested item is verified as any other).
             if (matches.length <= this.maxCandidates) {
               matches.push({ itemOffset, itemSize: size, path });
+            }
+            if (size >= MIN_BINARY_SIZE) {
+              if (nested.length < nestedBudget) {
+                nested.push({ itemOffset, itemSize: size });
+              } else {
+                nestedOverflow = true;
+              }
             }
           } else if (
             size >= MIN_BINARY_SIZE &&

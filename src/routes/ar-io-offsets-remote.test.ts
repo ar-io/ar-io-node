@@ -695,6 +695,16 @@ describe('remote offsets over real bundle bytes', () => {
       await locate(x.id, { rootTxId: root, rootOffset: xStart }),
       found(root, x, where, undefined),
     );
+    // A data offset alone, or no offset: the container fails as the item,
+    // and its nested item is still found.
+    assert.deepEqual(
+      await locate(x.id, { rootTxId: root, rootDataOffset: where.dataOffset }),
+      found(root, x, where, undefined),
+    );
+    assert.deepEqual(
+      await locate(x.id, { rootTxId: root }),
+      found(root, x, where, undefined),
+    );
   });
 
   it('verifies the copy a hint names by item offset alone', async () => {
