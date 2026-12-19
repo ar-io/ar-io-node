@@ -678,6 +678,25 @@ describe('remote offsets over real bundle bytes', () => {
     );
   });
 
+  it("descends into a container whose table entry reuses the nested item's ID", async () => {
+    const x = await sign('inside a mislabeled container');
+    const container = await sign(rawBundle([entry(x)]), true);
+    // The root's table lists the container under X's ID.
+    const root = newRoot(
+      rawBundle([entry(a), { id: x.id, bytes: container.getRaw() }]),
+    );
+    const containerStart = 32 + 64 * 2 + a.getRaw().length;
+    const xStart = containerStart + headerOf(container).length + 32 + 64;
+    const where = {
+      itemOffset: xStart,
+      dataOffset: xStart + headerOf(x).length,
+    };
+    assert.deepEqual(
+      await locate(x.id, { rootTxId: root, rootOffset: xStart }),
+      found(root, x, where, undefined),
+    );
+  });
+
   it('verifies the copy a hint names by item offset alone', async () => {
     const bytes = rawBundle([entry(a), entry(b), entry(a)]);
     const root = newRoot(bytes);
@@ -1173,6 +1192,13 @@ describe('offsetsRequestHops', () => {
     assert.equal(offsetsRequestHops(undefined), 0);
     assert.equal(offsetsRequestHops('0'), 0);
     assert.equal(offsetsRequestHops('00'), 0);
+    assert.equal(offsetsRequestHops('\t0 '), 0, 'HTTP whitespace');
+    assert.equal(
+      offsetsRequestHops('\u00a00'),
+      1,
+      'a non-breaking space is not HTTP whitespace',
+    );
+    assert.equal(offsetsRequestHops('0\u2003'), 1);
     for (const value of [
       '1',
       '99999999999999999999',
@@ -1235,6 +1261,27 @@ describe('RemoteOffsetsLookup races and conflicts', () => {
     // must not join it.
     assert.deepEqual(await lookup.lookup(ITEM_ID), LOCATION);
     assert.equal(calls.length, 2);
+  });
+
+  it('aborts leftover source work once the lookup has its answer', async () => {
+    const signals: AbortSignal[] = [];
+    const lookup = new RemoteOffsetsLookup({
+      enabled: true,
+      maxConcurrency: 8,
+      negativeCacheTtlMs: 30_000,
+      timeoutMs: 10_000,
+      ratePerMinute: 120,
+      // As when a circuit breaker timed out on a peer request and the
+      // composite moved on: the request is still bound to the signal.
+      resolve: async (_id, signal) => {
+        signals.push(signal);
+        return FOUND;
+      },
+    });
+    assert.deepEqual(await lookup.lookup(ITEM_ID), LOCATION);
+    await tick();
+    assert.equal(signals[0].aborted, true, 'leftover work is aborted');
+    assert.equal(lookup.inFlightCount, 0);
   });
 
   it('rejects a location in another root than the local one', async () => {
@@ -1360,22 +1407,26 @@ describe('remote offsets configuration', () => {
     assert.equal(config.OFFSETS_REMOTE_LOOKUP_TIMEOUT_MS, 2147483647);
   });
 
-  it('fails startup on an unknown or unsafe source', async () => {
-    for (const value of ['peers,graphql', 'gateways', ',']) {
+  it('fails startup on any source but peers, including turbo and cdb64-remote', async () => {
+    for (const value of [
+      'turbo',
+      'cdb64-remote',
+      'peers,turbo',
+      'peers,cdb64-remote',
+      'peers,graphql',
+      'gateways',
+      ',',
+    ]) {
       await assert.rejects(
         () => load({ OFFSETS_REMOTE_LOOKUP_SOURCES: value }),
-        /OFFSETS_REMOTE_LOOKUP_SOURCES must be a comma-separated list of \[peers, turbo, cdb64-remote\]/,
+        /OFFSETS_REMOTE_LOOKUP_SOURCES supports only \[peers\], got: /,
+        value,
       );
     }
   });
 
-  it('accepts the listed sources', async () => {
-    const config = await load({
-      OFFSETS_REMOTE_LOOKUP_SOURCES: 'peers, turbo,cdb64-remote',
-    });
-    assert.deepEqual(
-      [...config.OFFSETS_REMOTE_LOOKUP_SOURCES],
-      ['peers', 'turbo', 'cdb64-remote'],
-    );
+  it('accepts peers', async () => {
+    const config = await load({ OFFSETS_REMOTE_LOOKUP_SOURCES: ' peers ' });
+    assert.deepEqual([...config.OFFSETS_REMOTE_LOOKUP_SOURCES], ['peers']);
   });
 });

@@ -466,6 +466,41 @@ describe('CompositeRootTxIndex', () => {
     assert.equal(seen.length, 2);
   });
 
+  it("breakerNamePrefix keeps a second composite's breaker metrics apart", async () => {
+    const makePeers = () =>
+      makeIndex('PeersRootTxIndex', undefined) as DataItemRootIndex;
+    const dataPath = new CompositeRootTxIndex({
+      log,
+      indexes: [makePeers()],
+      circuitBreakerOptions: stableBreakerOptions,
+    });
+    const hints = new CompositeRootTxIndex({
+      log,
+      breakerNamePrefix: 'offsets-hint-',
+      indexes: [makePeers()],
+      circuitBreakerOptions: stableBreakerOptions,
+    });
+    const stateOf = async (breaker: string) =>
+      (await metrics.circuitBreakerState.get()).values.find(
+        (v) => v.labels.breaker === breaker,
+      )?.value;
+
+    const dataBreaker = (dataPath as any).circuitBreakers.get(
+      'PeersRootTxIndex',
+    );
+    const hintBreaker = (hints as any).circuitBreakers.get('PeersRootTxIndex');
+    assert.equal(dataBreaker.name, 'PeersRootTxIndex');
+    assert.equal(hintBreaker.name, 'offsets-hint-PeersRootTxIndex');
+
+    const before = await stateOf('peers-root-tx-index');
+    hintBreaker.open();
+    assert.equal(await stateOf('offsets-hint-peers-root-tx-index'), 1);
+    assert.equal(await stateOf('peers-root-tx-index'), before);
+    hintBreaker.close();
+    assert.equal(await stateOf('offsets-hint-peers-root-tx-index'), 0);
+    assert.equal(await stateOf('peers-root-tx-index'), before);
+  });
+
   it('opts.sources with no listed index resolves nothing', async () => {
     const db = makeIndex('StandaloneSqlite', { rootTxId: 'root-d' });
 

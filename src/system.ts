@@ -1405,45 +1405,34 @@ export const lookupLocalCdb64RootTx = async (
   offsetsCdb64RootTxIndex?.getLocalRootTx(id);
 const rootTxIndexes: DataItemRootIndex[] = [];
 
-/**
- * A `peers` root TX source built from PEERS_ROOT_TX_*. Each instance has its
- * own per-peer token buckets; `cache` is its offsets cache.
- */
-const createPeersRootTxIndex = (
-  cache: LRUCache<string, CachedPeerOffsets>,
-): PeersRootTxIndex =>
-  new PeersRootTxIndex({
-    log,
-    peerUrls: config.PEERS_ROOT_TX_URLS,
-    requestTimeoutMs: config.PEERS_ROOT_TX_REQUEST_TIMEOUT_MS,
-    rateLimitBurstSize: config.PEERS_ROOT_TX_RATE_LIMIT_BURST_SIZE,
-    rateLimitTokensPerInterval:
-      config.PEERS_ROOT_TX_RATE_LIMIT_TOKENS_PER_INTERVAL,
-    rateLimitInterval: config.PEERS_ROOT_TX_RATE_LIMIT_INTERVAL,
-    cache,
-  });
-
-// The remote sources the offsets route's hints may also use: the same
-// instances, which keep no per-peer budget (see offsetsHintRootTxIndex).
-let turboRootTxIndex: TurboRootTxIndex | undefined;
-let cdb64RemoteRootTxIndex: Cdb64RemoteRootTxIndex | undefined;
-
 for (const sourceName of config.ROOT_TX_LOOKUP_ORDER) {
   switch (sourceName.toLowerCase()) {
     case 'turbo':
-      turboRootTxIndex = new TurboRootTxIndex({
-        log,
-        turboEndpoint: config.TURBO_ENDPOINT,
-        requestTimeoutMs: config.TURBO_REQUEST_TIMEOUT_MS,
-        requestRetryCount: config.TURBO_REQUEST_RETRY_COUNT,
-        cache: turboOffsetsCache,
-      });
-      rootTxIndexes.push(turboRootTxIndex);
+      rootTxIndexes.push(
+        new TurboRootTxIndex({
+          log,
+          turboEndpoint: config.TURBO_ENDPOINT,
+          requestTimeoutMs: config.TURBO_REQUEST_TIMEOUT_MS,
+          requestRetryCount: config.TURBO_REQUEST_RETRY_COUNT,
+          cache: turboOffsetsCache,
+        }),
+      );
       break;
 
     case 'peers':
       if (Object.keys(config.PEERS_ROOT_TX_URLS).length > 0) {
-        rootTxIndexes.push(createPeersRootTxIndex(peerOffsetsCache));
+        rootTxIndexes.push(
+          new PeersRootTxIndex({
+            log,
+            peerUrls: config.PEERS_ROOT_TX_URLS,
+            requestTimeoutMs: config.PEERS_ROOT_TX_REQUEST_TIMEOUT_MS,
+            rateLimitBurstSize: config.PEERS_ROOT_TX_RATE_LIMIT_BURST_SIZE,
+            rateLimitTokensPerInterval:
+              config.PEERS_ROOT_TX_RATE_LIMIT_TOKENS_PER_INTERVAL,
+            rateLimitInterval: config.PEERS_ROOT_TX_RATE_LIMIT_INTERVAL,
+            cache: peerOffsetsCache,
+          }),
+        );
       } else {
         log.warn(
           'Peers root TX source configured but PEERS_ROOT_TX_URLS is empty',
@@ -1515,10 +1504,7 @@ for (const sourceName of config.ROOT_TX_LOOKUP_ORDER) {
     }
 
     case CDB_REMOTE_LOOKUP_SOURCE:
-      cdb64RemoteRootTxIndex = new Cdb64RemoteRootTxIndex(
-        getCdb64RootTxIndex(),
-      );
-      rootTxIndexes.push(cdb64RemoteRootTxIndex);
+      rootTxIndexes.push(new Cdb64RemoteRootTxIndex(getCdb64RootTxIndex()));
       break;
 
     default:
@@ -1588,8 +1574,7 @@ const txChunksOffsetAwareSource = new RootParentDataSource({
 
 /**
  * The remote fallback of `GET /ar-io/offsets/:id` (OFFSETS_REMOTE_LOOKUP_*):
- * asks only the configured remote root TX sources for a hint naming the
- * item's root, then finds the item in that root's own bundle index and
+ * asks only its own `peers` root TX source for a hint naming the item's root, then finds the item in that root's own bundle index and
  * authenticates it by its signature over the full item, everything read from
  * Arweave chunks (which also proves the root is an L1 transaction holding
  * those bytes). The root's data size bounds the walk: from this node's index
@@ -1624,56 +1609,46 @@ const offsetsRootDataSize = async (
 };
 
 /**
- * The root TX lookup the offsets route's hints use: only the sources in
- * OFFSETS_REMOTE_LOOKUP_SOURCES that ROOT_TX_LOOKUP_ORDER configures, in that
- * order, with circuit breakers of its own. `peers` is a separate
- * PeersRootTxIndex with its own per-peer token buckets and cache, so hints
- * never spend the tokens the data path's peer lookups need. Turbo and remote
- * CDB64 are the data path's instances, which keep no per-peer budget. Built
- * only when the feature is enabled, so nothing changes while it is off.
+ * The root TX lookup the offsets route's hints use: `peers` only (the one
+ * valid OFFSETS_REMOTE_LOOKUP_SOURCES value), as a PeersRootTxIndex separate
+ * from the data path's, with its own per-peer token buckets, cache and
+ * circuit breaker (metric label `offsets-hint-peers-root-tx-index`), so hints
+ * never spend the data path's peer tokens or flip its breaker state. Peers
+ * honour the lookup's abort signal. Built only when the feature is enabled
+ * and `peers` is configured, so nothing changes while it is off.
  */
-const offsetsHintRootTxIndex: CompositeRootTxIndex | undefined = (() => {
-  if (!config.OFFSETS_REMOTE_LOOKUP_ENABLED) {
-    return undefined;
-  }
-  const sources = config.OFFSETS_REMOTE_LOOKUP_SOURCES;
-  const indexes: DataItemRootIndex[] = [];
-  for (const sourceName of config.ROOT_TX_LOOKUP_ORDER) {
-    const token = sourceName.toLowerCase();
-    if (
-      token === 'peers' &&
-      sources.has('peers') &&
-      Object.keys(config.PEERS_ROOT_TX_URLS).length > 0
-    ) {
-      indexes.push(
-        createPeersRootTxIndex(
-          new LRUCache<string, CachedPeerOffsets>({
-            max: config.ROOT_TX_CACHE_MAX_SIZE,
-            ttl: config.ROOT_TX_CACHE_TTL_MS,
+const offsetsHintRootTxIndex: CompositeRootTxIndex | undefined =
+  config.OFFSETS_REMOTE_LOOKUP_ENABLED &&
+  config.ROOT_TX_LOOKUP_ORDER.some((s) => s.toLowerCase() === 'peers') &&
+  Object.keys(config.PEERS_ROOT_TX_URLS).length > 0
+    ? new CompositeRootTxIndex({
+        log,
+        breakerNamePrefix: 'offsets-hint-',
+        indexes: [
+          new PeersRootTxIndex({
+            log,
+            peerUrls: config.PEERS_ROOT_TX_URLS,
+            requestTimeoutMs: config.PEERS_ROOT_TX_REQUEST_TIMEOUT_MS,
+            rateLimitBurstSize: config.PEERS_ROOT_TX_RATE_LIMIT_BURST_SIZE,
+            rateLimitTokensPerInterval:
+              config.PEERS_ROOT_TX_RATE_LIMIT_TOKENS_PER_INTERVAL,
+            rateLimitInterval: config.PEERS_ROOT_TX_RATE_LIMIT_INTERVAL,
+            cache: new LRUCache<string, CachedPeerOffsets>({
+              max: config.ROOT_TX_CACHE_MAX_SIZE,
+              ttl: config.ROOT_TX_CACHE_TTL_MS,
+            }),
           }),
-        ),
-      );
-    } else if (
-      token === 'turbo' &&
-      sources.has('turbo') &&
-      turboRootTxIndex !== undefined
-    ) {
-      indexes.push(turboRootTxIndex);
-    } else if (
-      token === CDB_REMOTE_LOOKUP_SOURCE &&
-      sources.has('cdb64-remote') &&
-      cdb64RemoteRootTxIndex !== undefined
-    ) {
-      indexes.push(cdb64RemoteRootTxIndex);
-    }
-  }
-  if (indexes.length === 0) {
-    log.warn(
-      'OFFSETS_REMOTE_LOOKUP_ENABLED but no source in OFFSETS_REMOTE_LOOKUP_SOURCES is configured in ROOT_TX_LOOKUP_ORDER',
-    );
-  }
-  return new CompositeRootTxIndex({ log, indexes });
-})();
+        ],
+      })
+    : undefined;
+if (
+  config.OFFSETS_REMOTE_LOOKUP_ENABLED &&
+  offsetsHintRootTxIndex === undefined
+) {
+  log.warn(
+    'OFFSETS_REMOTE_LOOKUP_ENABLED but `peers` is not configured (ROOT_TX_LOOKUP_ORDER, PEERS_ROOT_TX_URLS); the remote offsets lookup finds no hints',
+  );
+}
 
 export const offsetsRemoteLookup = new RemoteOffsetsLookup({
   enabled: config.OFFSETS_REMOTE_LOOKUP_ENABLED,

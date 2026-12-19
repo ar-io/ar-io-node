@@ -295,7 +295,7 @@ arIoRouter.get('/ar-io/info', arIoInfoHandler);
  * or two per local CDB64 source.
  *
  * With `OFFSETS_REMOTE_LOOKUP_ENABLED`, an ID nothing local places is then
- * looked up in `OFFSETS_REMOTE_LOOKUP_SOURCES` (default `peers`) for a hint
+ * looked up in this node's peers (`PEERS_ROOT_TX_URLS`) for a hint
  * naming its root, and answered (source `peer-verified`) only with a
  * location this node finds in that root's own bundle index, read from
  * Arweave chunks, and authenticates by the item's signature over its full

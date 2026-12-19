@@ -42,8 +42,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   `--filter`. Rerunning a range resumes it. See `docs/cli.md`.
 
 - `GET /ar-io/offsets/:id` can answer an item nothing on the node places
-  when a remote root TX source (`OFFSETS_REMOTE_LOOKUP_SOURCES`, default
-  `peers`) names its root: the item is found in that bundle's own index,
+  when a peer (`PEERS_ROOT_TX_URLS`; `OFFSETS_REMOTE_LOOKUP_SOURCES`
+  supports only `peers`) names its root: the item is found in that bundle's own index,
   read from Arweave chunks, and answered only once its ANS-104 signature
   verifies over its full contents (up to `OFFSETS_REMOTE_VERIFY_MAX_BYTES`),
   so gateway cores no longer answer 404 for items their indexer unbundled

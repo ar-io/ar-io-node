@@ -359,7 +359,15 @@ export class VerifiedItemLocator {
             if (matches.length <= this.maxCandidates) {
               matches.push({ itemOffset, itemSize: size, path });
             }
-          } else if (entryId !== ctx.id && size >= MIN_BINARY_SIZE) {
+          } else if (
+            size >= MIN_BINARY_SIZE &&
+            // An entry naming the item but not starting at the hinted item
+            // offset may be a container mislabeled with its ID: still a
+            // possible bundle to descend into (its nested item is verified
+            // as any other), never a candidate itself.
+            (entryId !== ctx.id ||
+              (targetItem !== undefined && targetItem > itemOffset))
+          ) {
             if (nested.length < nestedBudget) {
               nested.push({ itemOffset, itemSize: size });
             } else {

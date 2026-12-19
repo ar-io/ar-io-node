@@ -96,8 +96,8 @@ export function buildRootTxOffsets(
 
 /**
  * Which lookup answered an offsets request. `peer-verified` is a location this
- * node found in the bundle index of a root that a remote root TX source (by
- * default a peer's `/ar-io/offsets`) named, and authenticated by the item's
+ * node found in the bundle index of a root that a peer's `/ar-io/offsets`
+ * named, and authenticated by the item's
  * signature over its full contents.
  */
 export type RootTxOffsetsSource = 'db' | 'cdb64' | 'l1' | 'peer-verified';

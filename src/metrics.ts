@@ -1615,6 +1615,9 @@ const breakerSourceNames = [
   'get-transaction-attributes',
   'graphql-root-tx-index',
   'hyperbeam-root-tx-index',
+  // The offsets route's hint lookup (OFFSETS_REMOTE_LOOKUP_ENABLED), kept
+  // apart from the data path's peers-root-tx-index.
+  'offsets-hint-peers-root-tx-index',
   'peers-root-tx-index',
   'turbo-root-tx-index',
   'turbo_dynamodb',

@@ -58,6 +58,7 @@ export class CompositeRootTxIndex implements DataItemRootIndex {
   constructor({
     log,
     indexes,
+    breakerNamePrefix = '',
     circuitBreakerOptions = {
       timeout: config.ROOT_TX_INDEX_CIRCUIT_BREAKER_TIMEOUT_MS,
       errorThresholdPercentage:
@@ -68,6 +69,13 @@ export class CompositeRootTxIndex implements DataItemRootIndex {
   }: {
     log: winston.Logger;
     indexes: DataItemRootIndex[];
+    /**
+     * Prefixed to each circuit breaker's name and its `breaker` metric label,
+     * so a second composite over the same index classes (the offsets route's
+     * hints) never shares state samples with the data path's. Empty by
+     * default: the data path's names and labels are unchanged.
+     */
+    breakerNamePrefix?: '' | 'offsets-hint-';
     circuitBreakerOptions?: CircuitBreaker.Options;
   }) {
     this.log = log.child({ class: this.constructor.name });
@@ -84,21 +92,22 @@ export class CompositeRootTxIndex implements DataItemRootIndex {
             : index.getRootTx(id, { signal }),
         {
           ...circuitBreakerOptions,
-          name,
+          name: `${breakerNamePrefix}${name}`,
         },
       );
 
       // Register metrics for this circuit breaker
       // Map class names to BreakerSource values
       // Handle GraphQL as a special case to keep it as one word
-      const breakerSourceName = name
-        .replace('RootTxIndex', '')
-        .replace('GraphQL', 'Graphql')
-        .replace('HyperBeam', 'Hyperbeam')
-        .replace(/([A-Z])/g, '-$1')
-        .toLowerCase()
-        .replace(/^-/, '')
-        .concat('-root-tx-index') as metrics.BreakerSource;
+      const breakerSourceName = (breakerNamePrefix +
+        name
+          .replace('RootTxIndex', '')
+          .replace('GraphQL', 'Graphql')
+          .replace('HyperBeam', 'Hyperbeam')
+          .replace(/([A-Z])/g, '-$1')
+          .toLowerCase()
+          .replace(/^-/, '')
+          .concat('-root-tx-index')) as metrics.BreakerSource;
 
       // Use both deprecated and new metrics setup for compatibility
       metrics.circuitBreakerMetrics.add(breaker);

@@ -211,7 +211,8 @@ export function offsetsRequestHops(
   if (typeof value !== 'string') {
     return 1;
   }
-  return /^\s*0+\s*$/.test(value) ? 0 : 1;
+  // HTTP optional whitespace only (space, tab), never other Unicode spaces.
+  return /^[ \t]*0+[ \t]*$/.test(value) ? 0 : 1;
 }
 
 /** Why a remote offsets lookup was not made, or how it ended. */
@@ -509,15 +510,14 @@ export class RemoteOffsetsLookup {
     }, this.timeoutMs);
     let outcome: RemoteOffsetsOutcome;
     let location: IndexedRemoteLocation | undefined;
+    // The work holds a concurrency slot until it settles, even after the
+    // deadline or every client has abandoned it, so work that does not stop
+    // on the signal still counts against OFFSETS_REMOTE_LOOKUP_MAX_CONCURRENCY
+    // (it is bounded only by its own timeouts). The waiters are not held: the
+    // answer is raced with the abort.
+    this.slotsHeld++;
+    const work = (async () => this.resolve(id, controller.signal))();
     try {
-      // The work holds a concurrency slot until it settles, even after the
-      // deadline or every client has abandoned it: some sources (Turbo,
-      // remote CDB64) do not stop on the signal, and their work still counts
-      // against OFFSETS_REMOTE_LOOKUP_MAX_CONCURRENCY. Such work is bounded
-      // only by the source's own timeouts. The waiters are not held: the
-      // answer is raced with the abort.
-      this.slotsHeld++;
-      const work = (async () => this.resolve(id, controller.signal))();
       work.then(
         () => this.slotsHeld--,
         () => this.slotsHeld--,
@@ -540,6 +540,14 @@ export class RemoteOffsetsLookup {
     } finally {
       clearTimeout(timer);
     }
+    // Once the answer is in, abort whatever source work is still bound to
+    // the signal (e.g. a peer request a circuit breaker timed out on), so
+    // none of it outlives the slot this lookup held. A no-op when the
+    // lookup already timed out or was abandoned.
+    work.then(
+      () => controller.abort(),
+      () => controller.abort(),
+    );
     if (location !== undefined) {
       this.positiveCache?.set(id, location);
     } else if (NEGATIVE_OUTCOMES.has(outcome)) {

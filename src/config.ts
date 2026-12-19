@@ -772,7 +772,7 @@ export const PEERS_ROOT_TX_RATE_LIMIT_INTERVAL = env.varOrDefault(
 
 // `GET /ar-io/offsets/:id` fallback to remote root TX sources. When nothing on
 // this node places an ID (local index, local CDB64, stable L1 check), the
-// route may ask the sources in OFFSETS_REMOTE_LOOKUP_SOURCES (of those in
+// route may ask its peers (PEERS_ROOT_TX_URLS, when `peers` is in
 // ROOT_TX_LOOKUP_ORDER) for a hint naming the item's root, and answers only
 // with a location it finds itself in that root's own bundle index (read from
 // Arweave chunks) and authenticates by the item's signature over its full
@@ -782,8 +782,8 @@ export const PEERS_ROOT_TX_RATE_LIMIT_INTERVAL = env.varOrDefault(
 export const OFFSETS_REMOTE_LOOKUP_ENABLED =
   env.varOrDefault('OFFSETS_REMOTE_LOOKUP_ENABLED', 'false') === 'true';
 
-// Root TX sources asked for a hint, by source label: `peers` (default),
-// `turbo`, `cdb64-remote`. Anything else is a startup error.
+// Root TX sources asked for a hint, by source label: only `peers` (the
+// default) is supported; anything else is a startup error.
 export const OFFSETS_REMOTE_LOOKUP_SOURCES = parseOffsetsRemoteLookupSources(
   env.varOrDefault('OFFSETS_REMOTE_LOOKUP_SOURCES', 'peers'),
 );
