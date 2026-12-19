@@ -270,6 +270,70 @@ export class Ans104OffsetSource {
   }
 
   /**
+   * Locates a data item in a root bundle from the bundles' own indexes (the
+   * `32 + 64N` header tables), descending into nested bundles, and reports
+   * the bundle path it walked.
+   *
+   * With `targetDataOffset`, only the item containing that offset is read at
+   * each level (as {@link getDataItemByOffset}), and the leaf's ID, computed
+   * from its header's signature, must be `dataItemId`. Without it, the
+   * tables are searched for the ID (as {@link getDataItemOffset}). Unlike
+   * {@link getDataItemOffsetWithPath}, no caller-supplied path is followed:
+   * the path returned is the one the index walk took.
+   *
+   * @returns the location, with `path` = `[rootBundleId, ...nested bundles]`
+   *   (IDs from the nested bundles' own headers), or `null` when the indexes
+   *   do not place the item there. Errors, including an abort, throw.
+   */
+  async locateDataItemInIndex(
+    dataItemId: string,
+    rootBundleId: string,
+    {
+      targetDataOffset,
+      signal,
+    }: { targetDataOffset?: number; signal?: AbortSignal } = {},
+  ): Promise<{
+    itemOffset: number;
+    dataOffset: number;
+    itemSize: number;
+    dataSize: number;
+    path: string[];
+  } | null> {
+    signal?.throwIfAborted();
+    const trail: string[] = [];
+    const result =
+      targetDataOffset !== undefined
+        ? await this.findByOffset(
+            dataItemId,
+            rootBundleId,
+            0,
+            targetDataOffset,
+            new Set<number>(),
+            signal,
+            trail,
+          )
+        : await this.findInBundle(
+            dataItemId,
+            rootBundleId,
+            0,
+            new Set<string>(),
+            undefined,
+            signal,
+            trail,
+          );
+    if (result === null) {
+      return null;
+    }
+    return {
+      itemOffset: result.itemOffset,
+      dataOffset: result.dataOffset,
+      itemSize: result.itemSize,
+      dataSize: result.dataSize,
+      path: [rootBundleId, ...trail],
+    };
+  }
+
+  /**
    * Finds the offset and size of a data item using a known traversal path.
    * Much faster than linear search when the path is available.
    *
@@ -549,6 +613,11 @@ export class Ans104OffsetSource {
     visited: Set<string>,
     rootBundleId?: string,
     signal?: AbortSignal,
+    /**
+     * When given, the IDs (from their own headers) of the nested bundles the
+     * search descended into, root excluded, are left in it on a hit.
+     */
+    trail?: string[],
   ): Promise<{
     itemOffset: number;
     dataOffset: number;
@@ -674,6 +743,7 @@ export class Ans104OffsetSource {
 
           // Recursively search within the nested bundle's payload
           // Skip the nested bundle's headers by adding headerSize to the offset
+          trail?.push(nestedBundleInfo.id);
           const result = await this.findInBundle(
             dataItemId,
             item.id,
@@ -681,10 +751,12 @@ export class Ans104OffsetSource {
             visited,
             actualRootBundleId,
             signal,
+            trail,
           );
           if (result) {
             return result;
           }
+          trail?.pop();
         }
       }
 
@@ -710,6 +782,8 @@ export class Ans104OffsetSource {
     targetDataOffset: number,
     visited: Set<number>,
     signal?: AbortSignal,
+    /** As for {@link findInBundle}: nested bundles descended into. */
+    trail?: string[],
   ): Promise<{
     itemOffset: number;
     dataOffset: number;
@@ -799,6 +873,7 @@ export class Ans104OffsetSource {
               nestedId: item.id,
               nestedDataStart: absoluteDataStart,
             });
+            trail?.push(headerInfo.id);
             return this.findByOffset(
               dataItemId,
               rootBundleId,
@@ -806,6 +881,7 @@ export class Ans104OffsetSource {
               targetDataOffset,
               visited,
               signal,
+              trail,
             );
           }
         }
