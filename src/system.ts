@@ -1583,14 +1583,22 @@ const txChunksOffsetAwareSource = new RootParentDataSource({
  */
 const offsetsRemoteLocator = new VerifiedItemLocator({
   log,
-  dataSource: baseTxChunksDataSource,
-  parseHeader: (rootTxId, itemOffset, itemSize, signal) =>
-    ans104ChunksOffsetSource.parseDataItemHeader(
-      rootTxId,
-      itemOffset,
-      itemSize,
-      signal,
-    ),
+  // Chunk reads for verification never rebroadcast: the chunk source here
+  // is the unwrapped one (no CHUNK_REBROADCAST_SOURCES side effect). It still
+  // shares the chunk request limit (CHUNK_REQUEST_CONCURRENCY) and the
+  // trusted node with ordinary retrievals. Built only when the feature is
+  // enabled; never read otherwise.
+  dataSource: config.OFFSETS_REMOTE_LOOKUP_ENABLED
+    ? new TxChunksDataSource({
+        log,
+        chainSource: arweaveClient,
+        chunkSource: fullChunkSource,
+        concurrencyLimit: chunkRequestLimit,
+        firstDataTimeoutMs: config.CHUNK_FIRST_DATA_TIMEOUT_MS,
+        txGeometrySource: config.TX_CHUNKS_GEOMETRY_DB_ENABLED ? db : undefined,
+        geometryCacheSize: config.TX_CHUNKS_GEOMETRY_CACHE_SIZE,
+      })
+    : baseTxChunksDataSource,
   verifyMaxBytes: config.OFFSETS_REMOTE_VERIFY_MAX_BYTES,
   onDecoySkipped: () =>
     metrics.offsetsRemoteLookupTotal.inc({ outcome: 'decoy_skipped' }),
@@ -1617,6 +1625,13 @@ const offsetsRootDataSize = async (
  * honour the lookup's abort signal. Built only when the feature is enabled
  * and `peers` is configured, so nothing changes while it is off.
  */
+// The hint index's own peer offsets cache; a hint the locator rejects is
+// evicted from it, so the next attempt asks the peer again.
+const offsetsHintPeerCache = new LRUCache<string, CachedPeerOffsets>({
+  max: config.ROOT_TX_CACHE_MAX_SIZE,
+  ttl: config.ROOT_TX_CACHE_TTL_MS,
+});
+
 const offsetsHintRootTxIndex: CompositeRootTxIndex | undefined =
   config.OFFSETS_REMOTE_LOOKUP_ENABLED &&
   config.ROOT_TX_LOOKUP_ORDER.some((s) => s.toLowerCase() === 'peers') &&
@@ -1633,10 +1648,7 @@ const offsetsHintRootTxIndex: CompositeRootTxIndex | undefined =
             rateLimitTokensPerInterval:
               config.PEERS_ROOT_TX_RATE_LIMIT_TOKENS_PER_INTERVAL,
             rateLimitInterval: config.PEERS_ROOT_TX_RATE_LIMIT_INTERVAL,
-            cache: new LRUCache<string, CachedPeerOffsets>({
-              max: config.ROOT_TX_CACHE_MAX_SIZE,
-              ttl: config.ROOT_TX_CACHE_TTL_MS,
-            }),
+            cache: offsetsHintPeerCache,
           }),
         ],
       })
@@ -1668,6 +1680,9 @@ export const offsetsRemoteLookup = new RemoteOffsetsLookup({
           accept: (result) => result.rootTxId !== id,
           signal: hintSignal,
         }),
+      onHintRejected: () => {
+        offsetsHintPeerCache.delete(id);
+      },
       locate: async ({
         id: itemId,
         rootTxId,

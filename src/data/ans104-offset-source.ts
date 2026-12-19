@@ -48,7 +48,7 @@ export interface DataItemMeta {
 // - Tag bytes: MAX_TAG_BYTES (4096 bytes from arbundles)
 // Total: 2 + 2052 + 1025 + 33 + 33 + 16 + 4096 = 7257 bytes
 // Add 1KB safety margin for future-proofing
-const MAX_DATA_ITEM_HEADER_SIZE =
+export const MAX_DATA_ITEM_HEADER_SIZE =
   2 + 2052 + 1025 + 33 + 33 + 16 + MAX_TAG_BYTES + 1024;
 
 interface DataItemHeader {

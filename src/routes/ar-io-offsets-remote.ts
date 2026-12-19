@@ -117,9 +117,46 @@ export async function locateFromRemoteHint({
   locate,
   signal,
   log,
+  onHintRejected,
 }: {
   id: string;
   /** Asks the remote sources; given the lookup's deadline signal. */
+  lookupHint: (signal: AbortSignal) => Promise<RootTxLookupResult | undefined>;
+  locate: LocateInIndex;
+  signal: AbortSignal;
+  log?: winston.Logger;
+  /**
+   * Called when the hint proved wrong (unparseable, or the root's index does
+   * not authenticate the item it named, or disagrees with its offsets), e.g.
+   * to evict it from the hint source's cache so the next attempt asks again.
+   */
+  onHintRejected?: () => void;
+}): Promise<RemoteLocateOutcome> {
+  const outcome = await locateFromRemoteHintOnce({
+    id,
+    lookupHint,
+    locate,
+    signal,
+    log,
+  });
+  if (REJECTED_HINT_OUTCOMES.has(outcome.outcome)) {
+    onHintRejected?.();
+  }
+  return outcome;
+}
+
+/** Outcomes that show a hint was wrong (not merely too costly to check). */
+const REJECTED_HINT_OUTCOMES: ReadonlySet<RemoteLocateOutcome['outcome']> =
+  new Set(['invalid_hint', 'not_found', 'mismatch', 'invalid_index']);
+
+async function locateFromRemoteHintOnce({
+  id,
+  lookupHint,
+  locate,
+  signal,
+  log,
+}: {
+  id: string;
   lookupHint: (signal: AbortSignal) => Promise<RootTxLookupResult | undefined>;
   locate: LocateInIndex;
   signal: AbortSignal;
@@ -213,6 +250,26 @@ export function offsetsRequestHops(
   }
   // HTTP optional whitespace only (space, tab), never other Unicode spaces.
   return /^[ \t]*0+[ \t]*$/.test(value) ? 0 : 1;
+}
+
+/**
+ * Whether the offsets route's 404 must be `no-store`: when the remote step
+ * was offered and missed (a miss can be transient), or when the feature is
+ * enabled but the step was withheld because the request carried
+ * `X-AR-IO-Hops` (a caller without it could get an answer). Those are the
+ * only responses that depend on the hop count, so the route sends no `Vary`
+ * on it. Every other 404 keeps its cache lifetime.
+ */
+export function offsetsNotFoundNoStore({
+  remoteOffered,
+  remoteEnabled,
+  hops,
+}: {
+  remoteOffered: boolean;
+  remoteEnabled: boolean;
+  hops: number;
+}): boolean {
+  return remoteOffered || (remoteEnabled && hops > 0);
 }
 
 /** Why a remote offsets lookup was not made, or how it ended. */
@@ -419,6 +476,11 @@ export class RemoteOffsetsLookup {
       }
       return location;
     };
+  }
+
+  /** Whether the remote step is enabled at all (OFFSETS_REMOTE_LOOKUP_ENABLED). */
+  get isEnabled(): boolean {
+    return this.enabled;
   }
 
   /** Looks `id` up through the guards. Never throws. */

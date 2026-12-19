@@ -792,7 +792,7 @@ export const OFFSETS_REMOTE_LOOKUP_SOURCES = parseOffsetsRemoteLookupSources(
 // another ID is answered 404 at once rather than queued.
 export const OFFSETS_REMOTE_LOOKUP_MAX_CONCURRENCY = env.positiveIntOrDefault(
   'OFFSETS_REMOTE_LOOKUP_MAX_CONCURRENCY',
-  8,
+  2,
 );
 
 // Remote offsets lookups started per minute (burst up to 10), on a token
@@ -821,7 +821,7 @@ if (OFFSETS_REMOTE_LOOKUP_TIMEOUT_MS > 2147483647) {
 // a larger item is a 404.
 export const OFFSETS_REMOTE_VERIFY_MAX_BYTES = env.positiveIntOrDefault(
   'OFFSETS_REMOTE_VERIFY_MAX_BYTES',
-  104857600,
+  10485760,
 );
 
 // How long an ID whose remote lookup found nothing (or a mismatch, an error

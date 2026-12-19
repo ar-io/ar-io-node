@@ -47,8 +47,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   read from Arweave chunks, and answered only once its ANS-104 signature
   verifies over its full contents (up to `OFFSETS_REMOTE_VERIFY_MAX_BYTES`),
   so gateway cores no longer answer 404 for items their indexer unbundled
-  minutes ago. A hint whose offsets disagree with the index is a 404, and
-  such 404s are sent `no-store`. For a nested item the answer omits
+  minutes ago. A hint whose offsets disagree with the index is a 404.
+  While enabled, a 404 that depends on the remote lookup (tried and missed,
+  or withheld because the request carried `X-AR-IO-Hops` >= 1) is sent
+  `no-store`; no response varies on `X-AR-IO-Hops`. Verification reads
+  never rebroadcast chunks, but share the chunk request limit and trusted
+  node with ordinary retrievals (defaults: 2 lookups at once, items up to
+  10 MiB). For a nested item the answer omits
   `path`, whose intermediate bundle IDs are not authenticated. Loop
   prevention relies on peers sending `X-AR-IO-Hops`, which releases before
   this one do not, so the peers asked should be gateways or indexers under

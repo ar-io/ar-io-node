@@ -22,6 +22,7 @@ import bs58 from 'bs58';
 
 import {
   locateFromRemoteHint,
+  offsetsNotFoundNoStore,
   offsetsRequestHops,
   parseRemoteHint,
   RemoteLocateOutcome,
@@ -34,8 +35,10 @@ import {
   sendRootTxOffsets,
   sendRootTxOffsetsNotFound,
 } from './ar-io-offsets-builder.js';
-import { Ans104OffsetSource } from '../data/ans104-offset-source.js';
-import { VerifiedItemLocator } from '../data/verified-item-locator.js';
+import {
+  VerifiedItemLocator,
+  parseHeaderBytes,
+} from '../data/verified-item-locator.js';
 import {
   ContiguousData,
   ContiguousDataSource,
@@ -114,6 +117,8 @@ describe('remote offsets over real bundle bytes', () => {
   let largestRead = 0;
   /** Roots whose reads come back a byte short. */
   const shortRoots = new Set<string>();
+  /** `root:offset` reads that fail, as a chunk retrieval can. */
+  const failingReads = new Set<string>();
   const chain: ContiguousDataSource = {
     async getData({
       id,
@@ -134,6 +139,9 @@ describe('remote offsets over real bundle bytes', () => {
             reject(signal.reason);
           });
         });
+      }
+      if (failingReads.has(`${id}:${region?.offset ?? 0}`)) {
+        throw new Error('Request failed with status code 503');
       }
       const bytes = roots.get(id);
       if (bytes === undefined) {
@@ -159,7 +167,6 @@ describe('remote offsets over real bundle bytes', () => {
       };
     },
   };
-  const ans104 = new Ans104OffsetSource({ log, dataSource: chain });
   let decoys = 0;
   type LocatorOptions = {
     verifyMaxBytes?: number;
@@ -170,14 +177,15 @@ describe('remote offsets over real bundle bytes', () => {
   let headerReads = 0;
   const locatorWith = ({
     verifyMaxBytes = 104857600,
+    // Default production cap is 10 MiB; tests size items themselves.
     ...limits
   }: LocatorOptions = {}) =>
     new VerifiedItemLocator({
       log,
       dataSource: chain,
-      parseHeader: (root, offset, size, signal) => {
+      parseHeader: (bytes, size) => {
         headerReads++;
-        return ans104.parseDataItemHeader(root, offset, size, signal);
+        return parseHeaderBytes(bytes, size);
       },
       verifyMaxBytes,
       ...limits,
@@ -756,6 +764,74 @@ describe('remote offsets over real bundle bytes', () => {
     assert.equal(decoys - before, 1, 'counted as a decoy, not unverifiable');
   });
 
+  it('propagates a failed read of a candidate header: neither a decoy nor not_found', async () => {
+    const root = newRoot(rawBundle([entry(a)]));
+    failingReads.add(`${root}:${32 + 64}`);
+    const before = decoys;
+    try {
+      await assert.rejects(
+        () => locate(a.id, { rootTxId: root }),
+        /status code 503/,
+      );
+    } finally {
+      failingReads.clear();
+    }
+    assert.equal(decoys, before);
+  });
+
+  it('propagates a failed read of a nested bundle header: not a non-bundle', async () => {
+    const container = await sign(rawBundle([entry(victim)]), true);
+    const root = newRoot(rawBundle([entry(container)]));
+    failingReads.add(`${root}:${32 + 64}`);
+    try {
+      await assert.rejects(
+        () => locate(victim.id, { rootTxId: root }),
+        /status code 503/,
+      );
+    } finally {
+      failingReads.clear();
+    }
+    // Readable again, the same walk finds it.
+    assert.equal(
+      (await locate(victim.id, { rootTxId: root })).outcome,
+      'found',
+    );
+  });
+
+  it('evicts a rejected hint from the hint cache, and keeps an accepted one', async () => {
+    const hintCache = new Map<string, RootTxLookupResult>();
+    let peerAsks = 0;
+    const askPeer = (hint: RootTxLookupResult) => async () => {
+      const cached = hintCache.get(victim.id);
+      if (cached !== undefined) return cached;
+      peerAsks++;
+      hintCache.set(victim.id, hint);
+      return hint;
+    };
+    const locator = locatorWith();
+    const run = (hint: RootTxLookupResult) =>
+      locateFromRemoteHint({
+        id: victim.id,
+        lookupHint: askPeer(hint),
+        locate: (args) =>
+          locator.locate({
+            ...args,
+            rootDataSize: roots.get(args.rootTxId)?.length ?? 0,
+          }),
+        signal: new AbortController().signal,
+        onHintRejected: () => hintCache.delete(victim.id),
+      });
+
+    // A wrong root: rejected and evicted, so the next attempt asks again.
+    assert.equal((await run({ rootTxId: honest })).outcome, 'not_found');
+    assert.equal(hintCache.has(victim.id), false);
+    const real = newRoot(rawBundle([entry(victim)]));
+    assert.equal((await run({ rootTxId: real })).outcome, 'found');
+    assert.equal(peerAsks, 2);
+    // Accepted: kept.
+    assert.equal(hintCache.get(victim.id)?.rootTxId, real);
+  });
+
   it('fails on a short read rather than parsing partial bytes', async () => {
     const root = newRoot(rawBundle([entry(a)]));
     shortRoots.add(root);
@@ -1315,34 +1391,75 @@ describe('RemoteOffsetsLookup races and conflicts', () => {
 
 describe('offsets response caching', () => {
   const app = express();
-  app.get('/offered', (_req, res) => sendRootTxOffsetsNotFound(res, 30, true));
+  app.get('/no-store', (_req, res) => sendRootTxOffsetsNotFound(res, 30, true));
   app.get('/local', (_req, res) => sendRootTxOffsetsNotFound(res, 30, false));
   app.get('/found', (_req, res) =>
     sendRootTxOffsets(res, { rootTxId: ROOT_TX_ID }, 60),
   );
 
-  it('does not store a 404 the remote step was offered for', async () => {
-    const res = await request(app).get('/offered');
+  it('sends no-store for a 404 that depends on the remote step, and no Vary', async () => {
+    const res = await request(app).get('/no-store');
     assert.equal(res.status, 404);
     assert.equal(res.headers['cache-control'], 'no-store');
-    assert.match(res.headers['vary'], /X-AR-IO-Hops/i);
+    assert.equal(res.headers['vary'], undefined);
   });
 
-  it('keeps the revalidatable 404 otherwise', async () => {
+  it('keeps the revalidatable 404 otherwise, with no Vary', async () => {
     const res = await request(app).get('/local');
     assert.equal(res.status, 404);
     assert.equal(
       res.headers['cache-control'],
       'public, max-age=30, must-revalidate',
     );
-    assert.match(res.headers['vary'], /X-AR-IO-Hops/i);
+    assert.equal(res.headers['vary'], undefined);
   });
 
-  it("leaves a 200's caching as it was", async () => {
+  it("leaves a 200's caching as it was, with no Vary", async () => {
     const res = await request(app).get('/found');
     assert.equal(res.status, 200);
     assert.equal(res.headers['cache-control'], 'public, max-age=60');
-    assert.match(res.headers['vary'], /X-AR-IO-Hops/i);
+    assert.equal(res.headers['vary'], undefined);
+  });
+
+  it('decides no-store only for 404s that depend on the remote step', () => {
+    // Offered and missed.
+    assert.equal(
+      offsetsNotFoundNoStore({
+        remoteOffered: true,
+        remoteEnabled: true,
+        hops: 0,
+      }),
+      true,
+    );
+    // Withheld because of X-AR-IO-Hops while enabled.
+    assert.equal(
+      offsetsNotFoundNoStore({
+        remoteOffered: false,
+        remoteEnabled: true,
+        hops: 1,
+      }),
+      true,
+    );
+    // Enabled, hop 0, not offered (a non-canonical alias): not hop-dependent.
+    assert.equal(
+      offsetsNotFoundNoStore({
+        remoteOffered: false,
+        remoteEnabled: true,
+        hops: 0,
+      }),
+      false,
+    );
+    // Feature off: nothing depends on hops.
+    for (const hops of [0, 1]) {
+      assert.equal(
+        offsetsNotFoundNoStore({
+          remoteOffered: false,
+          remoteEnabled: false,
+          hops,
+        }),
+        false,
+      );
+    }
   });
 });
 
@@ -1384,11 +1501,11 @@ describe('remote offsets configuration', () => {
     const config = await load({});
     assert.equal(config.OFFSETS_REMOTE_LOOKUP_ENABLED, false);
     assert.deepEqual([...config.OFFSETS_REMOTE_LOOKUP_SOURCES], ['peers']);
-    assert.equal(config.OFFSETS_REMOTE_LOOKUP_MAX_CONCURRENCY, 8);
+    assert.equal(config.OFFSETS_REMOTE_LOOKUP_MAX_CONCURRENCY, 2);
     assert.equal(config.OFFSETS_REMOTE_LOOKUP_RATE_PER_MINUTE, 120);
     assert.equal(config.OFFSETS_REMOTE_LOOKUP_TIMEOUT_MS, 10000);
     assert.equal(config.OFFSETS_REMOTE_NEGATIVE_CACHE_TTL_MS, 30000);
-    assert.equal(config.OFFSETS_REMOTE_VERIFY_MAX_BYTES, 104857600);
+    assert.equal(config.OFFSETS_REMOTE_VERIFY_MAX_BYTES, 10485760);
   });
 
   for (const [name, value] of [

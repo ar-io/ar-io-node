@@ -40,7 +40,10 @@ import {
   indexesToAdvertise,
 } from './upstream-published-indexes.js';
 import { buildGatewayPeers, buildSelfEntry } from './ar-io-peers-builder.js';
-import { offsetsRequestHops } from './ar-io-offsets-remote.js';
+import {
+  offsetsNotFoundNoStore,
+  offsetsRequestHops,
+} from './ar-io-offsets-remote.js';
 
 const arweave = Arweave.init({});
 
@@ -341,9 +344,12 @@ arIoRouter.get('/ar-io/offsets/:id', async (req: Request, res: Response) => {
     // Only for a request no other gateway forwarded (hops 0 or absent): a
     // peer asking us never makes us ask the network. Aborted when the client
     // goes away, so a lookup nobody waits for any more is abandoned.
+    const hops = offsetsRequestHops(
+      req.headers[headerNames.hops.toLowerCase()],
+    );
     const lookupRemote = system.offsetsRemoteLookup.forRequest(
       id,
-      offsetsRequestHops(req.headers[headerNames.hops.toLowerCase()]),
+      hops,
       clientGone.signal,
       attributes?.rootTransactionId,
     );
@@ -361,12 +367,19 @@ arIoRouter.get('/ar-io/offsets/:id', async (req: Request, res: Response) => {
       // Not an error: this node simply cannot place the ID inside a root
       // transaction. Kept revalidatable — the answer changes once the
       // containing bundle is unbundled and indexed, or a band covering it is
-      // installed — and not stored at all when the remote step was offered,
-      // whose miss can be transient (rate limit, deadline, saturation).
+      // installed.
+      // A 404 is not stored when the remote step was offered (its miss can
+      // be transient) or withheld only because of X-AR-IO-Hops (a hop-0
+      // caller could get an answer), so no cache serves it to anyone else.
+      // That is the only response that differs by hop count, so no Vary.
       sendRootTxOffsetsNotFound(
         res,
         config.CACHE_NOT_FOUND_MAX_AGE,
-        lookupRemote !== undefined,
+        offsetsNotFoundNoStore({
+          remoteOffered: lookupRemote !== undefined,
+          remoteEnabled: system.offsetsRemoteLookup.isEnabled,
+          hops,
+        }),
       );
       return;
     }

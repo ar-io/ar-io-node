@@ -818,8 +818,7 @@ paths:
         own table (`[rootTxId]`); for a nested item it is omitted, since the
         intermediate bundle IDs are not authenticated and the root-relative
         offsets suffice. Requests with `X-AR-IO-Hops` of 1 or more never
-        trigger this lookup; responses vary on that header, and a 404 the
-        lookup was offered for is sent `no-store`. Loop prevention depends on
+        trigger this lookup. Loop prevention depends on
         peers sending `X-AR-IO-Hops` (`PeersRootTxIndex` does from this
         release; older peers do not), so list in `PEERS_ROOT_TX_URLS` only
         gateways or indexers under your own control; fan-out through older
@@ -831,8 +830,15 @@ paths:
         in `ROOT_TX_LOOKUP_ORDER`, as it is by default.
 
         A 200 is cached for `CACHE_DEFAULT_MAX_AGE` seconds, short because a
-        band can be replaced or withdrawn; a 404 for `CACHE_NOT_FOUND_MAX_AGE`
-        seconds with `must-revalidate`; a 500 is `no-store`.
+        band can be replaced or withdrawn; a 500 is `no-store`. A 404 is
+        cached for `CACHE_NOT_FOUND_MAX_AGE` seconds with `must-revalidate`,
+        except while `OFFSETS_REMOTE_LOOKUP_ENABLED=true` when the 404 depends
+        on the remote lookup: it is `no-store` when the lookup was tried and
+        missed (a miss can be transient: rate limit, saturation, deadline)
+        and when it was not tried because the request carried
+        `X-AR-IO-Hops` of 1 or more (a caller without that header could get
+        an answer). No other response depends on `X-AR-IO-Hops`, so none
+        carries `Vary` on it.
 
         A 200 is signed with HTTP Message Signatures (when the gateway signs
         responses, the default), with `Content-Digest` binding the body, so
@@ -924,7 +930,11 @@ paths:
             a recorded offset.
           headers:
             Cache-Control:
-              description: '`public, max-age=<CACHE_NOT_FOUND_MAX_AGE>, must-revalidate`'
+              description: |
+                `public, max-age=<CACHE_NOT_FOUND_MAX_AGE>, must-revalidate`,
+                or, with `OFFSETS_REMOTE_LOOKUP_ENABLED=true`, `no-store` when
+                the remote lookup was tried and missed or was withheld because
+                the request carried `X-AR-IO-Hops` of 1 or more.
               schema:
                 type: string
           content:

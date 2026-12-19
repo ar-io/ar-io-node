@@ -15,6 +15,10 @@ import winston from 'winston';
 
 import { ContiguousDataSource } from '../types.js';
 import {
+  Ans104OffsetSource,
+  MAX_DATA_ITEM_HEADER_SIZE,
+} from './ans104-offset-source.js';
+import {
   DataItemSignedFields,
   DataItemVerificationError,
   VerifyingPayloadStream,
@@ -74,6 +78,40 @@ interface WalkContext {
   walkLimitHit: boolean;
 }
 
+/**
+ * Parses an ANS-104 data item header from bytes already in memory, with the
+ * header parser the data path uses (`Ans104OffsetSource.parseDataItemHeader`)
+ * over a source that serves only these bytes and cannot fail to retrieve
+ * them: anything it throws is a malformed header.
+ */
+export async function parseHeaderBytes(
+  headerBytes: Buffer,
+  itemSize: number,
+): Promise<ParsedItemHeader> {
+  const memory: ContiguousDataSource = {
+    async getData({ region }) {
+      const start = region?.offset ?? 0;
+      const slice = headerBytes.subarray(
+        start,
+        region?.size !== undefined ? start + region.size : undefined,
+      );
+      return {
+        stream: Readable.from([slice]),
+        size: slice.length,
+        verified: false,
+        trusted: false,
+        cached: false,
+      };
+    },
+  };
+  return new Ans104OffsetSource({
+    log: silentLog,
+    dataSource: memory,
+  }).parseDataItemHeader('header', 0, itemSize);
+}
+
+const silentLog = winston.createLogger({ silent: true });
+
 /** Bundle table entries read (and searched) per slice. */
 const TABLE_SLICE_ENTRIES = 4096;
 
@@ -118,10 +156,8 @@ export class VerifiedItemLocator {
   private readonly log: winston.Logger;
   private readonly dataSource: ContiguousDataSource;
   private readonly parseHeader: (
-    rootTxId: string,
-    itemOffset: number,
+    headerBytes: Buffer,
     itemSize: number,
-    signal: AbortSignal,
   ) => Promise<ParsedItemHeader>;
   private readonly maxCandidates: number;
   private readonly maxHeaderReads: number;
@@ -132,7 +168,7 @@ export class VerifiedItemLocator {
   constructor({
     log,
     dataSource,
-    parseHeader,
+    parseHeader = parseHeaderBytes,
     maxCandidates = 4,
     maxHeaderReads = 256,
     maxBundleItems = 100_000,
@@ -142,12 +178,15 @@ export class VerifiedItemLocator {
     log: winston.Logger;
     /** Reads the root's data by region (chunk-backed in production). */
     dataSource: ContiguousDataSource;
-    /** Parses the ANS-104 header at an offset of the root's data. */
-    parseHeader: (
-      rootTxId: string,
-      itemOffset: number,
+    /**
+     * Parses an ANS-104 header from bytes already read (the item's first
+     * `min(itemSize, MAX_DATA_ITEM_HEADER_SIZE)` bytes). It reads nothing, so
+     * anything it throws means a malformed header. Default:
+     * {@link parseHeaderBytes}.
+     */
+    parseHeader?: (
+      headerBytes: Buffer,
       itemSize: number,
-      signal: AbortSignal,
     ) => Promise<ParsedItemHeader>;
     maxCandidates?: number;
     maxHeaderReads?: number;
@@ -264,6 +303,30 @@ export class VerifiedItemLocator {
       throw new Error(`Short read: ${bytes.length} of ${size} bytes`);
     }
     return bytes.subarray(0, size);
+  }
+
+  /**
+   * Reads an item's header bytes (at most {@link MAX_DATA_ITEM_HEADER_SIZE},
+   * never past the item), then parses them from memory. A read that fails or
+   * comes back short throws: the bytes could not be retrieved, which proves
+   * nothing about the item. `undefined` means the bytes were read and are
+   * not a well-formed header.
+   */
+  private async readHeader(
+    ctx: WalkContext,
+    itemOffset: number,
+    itemSize: number,
+  ): Promise<{ header?: ParsedItemHeader; bytes: Buffer }> {
+    const bytes = await this.read(
+      ctx,
+      itemOffset,
+      Math.min(itemSize, MAX_DATA_ITEM_HEADER_SIZE),
+    );
+    try {
+      return { header: await this.parseHeader(bytes, itemSize), bytes };
+    } catch {
+      return { bytes };
+    }
   }
 
   /**
@@ -399,18 +462,12 @@ export class VerifiedItemLocator {
         return;
       }
       ctx.headerReads++;
-      let header: ParsedItemHeader | undefined;
-      try {
-        header = await this.parseHeader(
-          ctx.rootTxId,
-          entry.itemOffset,
-          entry.itemSize,
-          ctx.signal,
-        );
-      } catch {
-        ctx.signal.throwIfAborted();
-        header = undefined;
-      }
+      // A failed read propagates; a malformed header is just not a bundle.
+      const { header } = await this.readHeader(
+        ctx,
+        entry.itemOffset,
+        entry.itemSize,
+      );
       if (
         header !== undefined &&
         header.headerSize < entry.itemSize &&
@@ -446,32 +503,22 @@ export class VerifiedItemLocator {
     if (candidate.itemSize > this.verifyMaxBytes) {
       return { outcome: 'too_large' };
     }
-    let header: ParsedItemHeader;
-    try {
-      header = await this.parseHeader(
-        ctx.rootTxId,
-        candidate.itemOffset,
-        candidate.itemSize,
-        ctx.signal,
-      );
-    } catch {
-      ctx.signal.throwIfAborted();
+    // A failed read propagates (the outcome is an error, not a decoy).
+    const { header, bytes } = await this.readHeader(
+      ctx,
+      candidate.itemOffset,
+      candidate.itemSize,
+    );
+    if (header === undefined) {
       // A signature type the header parser does not know cannot be checked;
-      // anything else that does not parse is not the item.
-      // An entry too short to hold the type field is not the item; never
-      // read past the candidate into its neighbor.
-      if (candidate.itemSize < 2) {
-        return { outcome: 'decoy' };
-      }
-      try {
-        const type = byteArrayToLong(
-          await this.read(ctx, candidate.itemOffset, 2),
-        );
-        if (!isSupportedSignatureType(type)) {
-          return { outcome: 'unverifiable' };
-        }
-      } catch {
-        ctx.signal.throwIfAborted();
+      // anything else that does not parse is not the item. The type field
+      // is taken from the bytes already read, within the candidate: an
+      // entry too short to hold it is not the item.
+      if (
+        bytes.length >= 2 &&
+        !isSupportedSignatureType(byteArrayToLong(bytes.subarray(0, 2)))
+      ) {
+        return { outcome: 'unverifiable' };
       }
       return { outcome: 'decoy' };
     }

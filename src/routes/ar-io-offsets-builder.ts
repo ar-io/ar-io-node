@@ -435,8 +435,6 @@ export function sendRootTxOffsets(
   maxAgeSeconds: number,
 ): void {
   const body = JSON.stringify(offsets);
-  // The answer can depend on the hop count (only hops 0 may ask the network).
-  res.vary(headerNames.hops);
   // A band can be replaced or withdrawn, so the TTL stays short.
   res.setHeader('Cache-Control', `public, max-age=${maxAgeSeconds}`);
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
@@ -451,23 +449,24 @@ export function sendRootTxOffsets(
 }
 
 /**
- * Sends the offsets route's 404. A 404 the remote step could have turned
- * into an answer (it was offered to the request: rate limited, saturated,
- * timed out, aborted, or simply not found remotely yet) is `no-store`, so no
- * cache keeps serving it; otherwise it is cached for `maxAgeSeconds` with
- * `must-revalidate`, as before. Either way it varies on `X-AR-IO-Hops`.
+ * Sends the offsets route's 404.
+ *
+ * With `noStore` it is `Cache-Control: no-store`: the route sends that for
+ * every 404 whose answer depends on the remote step (it was offered and
+ * missed, which can be transient, or it was withheld because the request
+ * carried `X-AR-IO-Hops`), so no shared cache keeps serving it, to this or
+ * any other caller. Otherwise it is cached for `maxAgeSeconds` with
+ * `must-revalidate`, as before. No `Vary` is sent: nothing a cache may store
+ * depends on the hop count.
  */
 export function sendRootTxOffsetsNotFound(
   res: Response,
   maxAgeSeconds: number,
-  remoteOffered: boolean,
+  noStore: boolean,
 ): void {
-  res.vary(headerNames.hops);
   res.setHeader(
     'Cache-Control',
-    remoteOffered
-      ? 'no-store'
-      : `public, max-age=${maxAgeSeconds}, must-revalidate`,
+    noStore ? 'no-store' : `public, max-age=${maxAgeSeconds}, must-revalidate`,
   );
   res.status(404).send('Offsets not found');
 }
