@@ -371,6 +371,87 @@ describe('CompositeRootTxIndex', () => {
     assert.equal(db.calls, 1);
     assert.equal(cdb.calls, 0);
   });
+
+  it('opts.sources skips unlisted indexes without firing their breakers', async () => {
+    const db = makeIndex('StandaloneSqlite', async () => {
+      throw new Error('must not be probed');
+    });
+    const graphql = makeIndex('GraphQLRootTxIndex', {
+      rootTxId: 'root-g',
+      rootOffset: 1,
+      rootDataOffset: 2,
+    });
+    const peers = makeIndex('PeersRootTxIndex', {
+      rootTxId: 'root-p',
+      rootOffset: 10,
+      rootDataOffset: 20,
+    });
+
+    const composite = new CompositeRootTxIndex({
+      log,
+      indexes: [db, graphql, peers],
+      circuitBreakerOptions: stableBreakerOptions,
+    });
+
+    const result = await composite.getRootTx(ID, {
+      sources: new Set(['peers', 'turbo', 'cdb64-remote']),
+    });
+    assert.equal(result?.rootTxId, 'root-p');
+    assert.equal(db.calls, 0);
+    assert.equal(graphql.calls, 0);
+    assert.equal(peers.calls, 1);
+    const breakers = (composite as any).circuitBreakers;
+    assert.equal(breakers.get('StandaloneSqlite').stats.fires, 0);
+    assert.equal(breakers.get('GraphQLRootTxIndex').stats.fires, 0);
+    assert.equal(breakers.get('PeersRootTxIndex').stats.fires, 1);
+  });
+
+  it('opts.sources combines with opts.accept', async () => {
+    const turbo = makeIndex('TurboRootTxIndex', { rootTxId: 'root-t' });
+    const graphql = makeIndex('GraphQLRootTxIndex', {
+      rootTxId: 'root-g',
+      rootOffset: 1,
+      rootDataOffset: 2,
+    });
+    const peers = makeIndex('PeersRootTxIndex', {
+      rootTxId: 'root-p',
+      rootOffset: 10,
+      rootDataOffset: 20,
+    });
+
+    const composite = new CompositeRootTxIndex({
+      log,
+      indexes: [turbo, graphql, peers],
+      circuitBreakerOptions: stableBreakerOptions,
+    });
+
+    const result = await composite.getRootTx(ID, {
+      sources: new Set(['peers', 'turbo']),
+      accept: (r) =>
+        r.rootOffset !== undefined && r.rootDataOffset !== undefined,
+    });
+    // turbo's bare root is not accepted, graphql is not asked, peers answers.
+    assert.equal(result?.rootTxId, 'root-p');
+    assert.equal(turbo.calls, 1);
+    assert.equal(graphql.calls, 0);
+    assert.equal(peers.calls, 1);
+  });
+
+  it('opts.sources with no listed index resolves nothing', async () => {
+    const db = makeIndex('StandaloneSqlite', { rootTxId: 'root-d' });
+
+    const composite = new CompositeRootTxIndex({
+      log,
+      indexes: [db],
+      circuitBreakerOptions: stableBreakerOptions,
+    });
+
+    assert.equal(
+      await composite.getRootTx(ID, { sources: new Set(['peers']) }),
+      undefined,
+    );
+    assert.equal(db.calls, 0);
+  });
 });
 
 describe('CompositeRootTxIndex source naming', () => {

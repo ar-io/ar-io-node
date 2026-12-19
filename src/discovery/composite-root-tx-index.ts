@@ -126,6 +126,10 @@ export class CompositeRootTxIndex implements DataItemRootIndex {
    * metadata it will derive locally. When omitted, the default actionable
    * acceptance above applies.
    *
+   * `opts.sources` restricts the lookup to the indexes with those source
+   * labels (see {@link GetRootTxOptions.sources}); the rest are skipped
+   * without being probed.
+   *
    * @param id - base64url data item / transaction ID to resolve.
    * @param opts - optional lookup options; see {@link GetRootTxOptions}.
    * @returns The root transaction info, or `undefined` if unresolved.
@@ -172,6 +176,12 @@ export class CompositeRootTxIndex implements DataItemRootIndex {
       const indexName = index.constructor.name;
       const sourceName = this.getSourceName(indexName);
       const circuitBreaker = this.circuitBreakers.get(indexName)!;
+
+      // Skip indexes the caller excluded: not probed, so neither their circuit
+      // breaker nor their per-source metrics see this lookup.
+      if (opts?.sources !== undefined && !opts.sources.has(sourceName)) {
+        continue;
+      }
 
       // Skip if circuit is open
       if (circuitBreaker.opened) {

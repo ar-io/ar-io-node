@@ -1425,6 +1425,15 @@ export interface GetRootTxOptions {
    * predicate to avoid probing remote sources such as GraphQL.
    */
   accept?: (result: RootTxLookupResult) => boolean;
+  /**
+   * Restricts the lookup to the indexes whose source label (the
+   * `root_tx_lookup_total` `source` label: `db`, `cdb64`, `cdb64-remote`,
+   * `peers`, `turbo`, `gateways`, `graphql`, `hyperbeam`) is in the set. The
+   * others are skipped without being probed: their circuit breakers are not
+   * fired and no per-source metrics are recorded for them. When omitted, every
+   * configured index is probed, as before.
+   */
+  sources?: ReadonlySet<string>;
 }
 
 /**
