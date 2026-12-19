@@ -495,33 +495,6 @@ export class RootParentDataSource implements ContiguousDataSource {
   }
 
   /**
-   * Confirms, with one bounded header read, that the data item at
-   * `(rootTxId, itemOffset)` is the requested item (its ID, computed from the
-   * header's signature, matches) and that its payload starts at `dataOffset`.
-   *
-   * The same check the data path runs before serving from a location an index
-   * supplied (see `confirmItemLocation`, ar-io/ar-io-node#937), exposed for
-   * callers that must vouch for a location without serving it, such as the
-   * `/ar-io/offsets/:id` route confirming an answer from a remote source.
-   * `dataSize` only bounds the read; it is not confirmed.
-   *
-   * @returns `true` only when the header at the offset is the requested item.
-   *   An unreadable header is `false`; an aborted `signal` throws.
-   */
-  async confirmDataItemLocation(location: {
-    id: string;
-    rootTxId: string;
-    itemOffset: number;
-    dataOffset: number;
-    dataSize: number;
-    signal?: AbortSignal;
-    /** Where the location came from, for logs and metrics. */
-    source: string;
-  }): Promise<boolean> {
-    return this.confirmItemLocation(location);
-  }
-
-  /**
    * Finds where a bundle recorded as a root actually sits, when it is itself a
    * data item rather than an L1 transaction: the bundle's own root and the
    * offset of its payload in that root.
