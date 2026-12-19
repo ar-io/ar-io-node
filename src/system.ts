@@ -1405,34 +1405,45 @@ export const lookupLocalCdb64RootTx = async (
   offsetsCdb64RootTxIndex?.getLocalRootTx(id);
 const rootTxIndexes: DataItemRootIndex[] = [];
 
+/**
+ * A `peers` root TX source built from PEERS_ROOT_TX_*. Each instance has its
+ * own per-peer token buckets; `cache` is its offsets cache.
+ */
+const createPeersRootTxIndex = (
+  cache: LRUCache<string, CachedPeerOffsets>,
+): PeersRootTxIndex =>
+  new PeersRootTxIndex({
+    log,
+    peerUrls: config.PEERS_ROOT_TX_URLS,
+    requestTimeoutMs: config.PEERS_ROOT_TX_REQUEST_TIMEOUT_MS,
+    rateLimitBurstSize: config.PEERS_ROOT_TX_RATE_LIMIT_BURST_SIZE,
+    rateLimitTokensPerInterval:
+      config.PEERS_ROOT_TX_RATE_LIMIT_TOKENS_PER_INTERVAL,
+    rateLimitInterval: config.PEERS_ROOT_TX_RATE_LIMIT_INTERVAL,
+    cache,
+  });
+
+// The remote sources the offsets route's hints may also use: the same
+// instances, which keep no per-peer budget (see offsetsHintRootTxIndex).
+let turboRootTxIndex: TurboRootTxIndex | undefined;
+let cdb64RemoteRootTxIndex: Cdb64RemoteRootTxIndex | undefined;
+
 for (const sourceName of config.ROOT_TX_LOOKUP_ORDER) {
   switch (sourceName.toLowerCase()) {
     case 'turbo':
-      rootTxIndexes.push(
-        new TurboRootTxIndex({
-          log,
-          turboEndpoint: config.TURBO_ENDPOINT,
-          requestTimeoutMs: config.TURBO_REQUEST_TIMEOUT_MS,
-          requestRetryCount: config.TURBO_REQUEST_RETRY_COUNT,
-          cache: turboOffsetsCache,
-        }),
-      );
+      turboRootTxIndex = new TurboRootTxIndex({
+        log,
+        turboEndpoint: config.TURBO_ENDPOINT,
+        requestTimeoutMs: config.TURBO_REQUEST_TIMEOUT_MS,
+        requestRetryCount: config.TURBO_REQUEST_RETRY_COUNT,
+        cache: turboOffsetsCache,
+      });
+      rootTxIndexes.push(turboRootTxIndex);
       break;
 
     case 'peers':
       if (Object.keys(config.PEERS_ROOT_TX_URLS).length > 0) {
-        rootTxIndexes.push(
-          new PeersRootTxIndex({
-            log,
-            peerUrls: config.PEERS_ROOT_TX_URLS,
-            requestTimeoutMs: config.PEERS_ROOT_TX_REQUEST_TIMEOUT_MS,
-            rateLimitBurstSize: config.PEERS_ROOT_TX_RATE_LIMIT_BURST_SIZE,
-            rateLimitTokensPerInterval:
-              config.PEERS_ROOT_TX_RATE_LIMIT_TOKENS_PER_INTERVAL,
-            rateLimitInterval: config.PEERS_ROOT_TX_RATE_LIMIT_INTERVAL,
-            cache: peerOffsetsCache,
-          }),
-        );
+        rootTxIndexes.push(createPeersRootTxIndex(peerOffsetsCache));
       } else {
         log.warn(
           'Peers root TX source configured but PEERS_ROOT_TX_URLS is empty',
@@ -1504,7 +1515,10 @@ for (const sourceName of config.ROOT_TX_LOOKUP_ORDER) {
     }
 
     case CDB_REMOTE_LOOKUP_SOURCE:
-      rootTxIndexes.push(new Cdb64RemoteRootTxIndex(getCdb64RootTxIndex()));
+      cdb64RemoteRootTxIndex = new Cdb64RemoteRootTxIndex(
+        getCdb64RootTxIndex(),
+      );
+      rootTxIndexes.push(cdb64RemoteRootTxIndex);
       break;
 
     default:
@@ -1609,6 +1623,58 @@ const offsetsRootDataSize = async (
   return (await arweaveClient.getTxOffset(rootTxId, signal)).size;
 };
 
+/**
+ * The root TX lookup the offsets route's hints use: only the sources in
+ * OFFSETS_REMOTE_LOOKUP_SOURCES that ROOT_TX_LOOKUP_ORDER configures, in that
+ * order, with circuit breakers of its own. `peers` is a separate
+ * PeersRootTxIndex with its own per-peer token buckets and cache, so hints
+ * never spend the tokens the data path's peer lookups need. Turbo and remote
+ * CDB64 are the data path's instances, which keep no per-peer budget. Built
+ * only when the feature is enabled, so nothing changes while it is off.
+ */
+const offsetsHintRootTxIndex: CompositeRootTxIndex | undefined = (() => {
+  if (!config.OFFSETS_REMOTE_LOOKUP_ENABLED) {
+    return undefined;
+  }
+  const sources = config.OFFSETS_REMOTE_LOOKUP_SOURCES;
+  const indexes: DataItemRootIndex[] = [];
+  for (const sourceName of config.ROOT_TX_LOOKUP_ORDER) {
+    const token = sourceName.toLowerCase();
+    if (
+      token === 'peers' &&
+      sources.has('peers') &&
+      Object.keys(config.PEERS_ROOT_TX_URLS).length > 0
+    ) {
+      indexes.push(
+        createPeersRootTxIndex(
+          new LRUCache<string, CachedPeerOffsets>({
+            max: config.ROOT_TX_CACHE_MAX_SIZE,
+            ttl: config.ROOT_TX_CACHE_TTL_MS,
+          }),
+        ),
+      );
+    } else if (
+      token === 'turbo' &&
+      sources.has('turbo') &&
+      turboRootTxIndex !== undefined
+    ) {
+      indexes.push(turboRootTxIndex);
+    } else if (
+      token === CDB_REMOTE_LOOKUP_SOURCE &&
+      sources.has('cdb64-remote') &&
+      cdb64RemoteRootTxIndex !== undefined
+    ) {
+      indexes.push(cdb64RemoteRootTxIndex);
+    }
+  }
+  if (indexes.length === 0) {
+    log.warn(
+      'OFFSETS_REMOTE_LOOKUP_ENABLED but no source in OFFSETS_REMOTE_LOOKUP_SOURCES is configured in ROOT_TX_LOOKUP_ORDER',
+    );
+  }
+  return new CompositeRootTxIndex({ log, indexes });
+})();
+
 export const offsetsRemoteLookup = new RemoteOffsetsLookup({
   enabled: config.OFFSETS_REMOTE_LOOKUP_ENABLED,
   maxConcurrency: config.OFFSETS_REMOTE_LOOKUP_MAX_CONCURRENCY,
@@ -1621,18 +1687,25 @@ export const offsetsRemoteLookup = new RemoteOffsetsLookup({
       id,
       signal,
       log,
-      lookupHint: (hintSignal) =>
-        rootTxIndex.getRootTx(id, {
+      lookupHint: async (hintSignal) =>
+        offsetsHintRootTxIndex?.getRootTx(id, {
           sources: config.OFFSETS_REMOTE_LOOKUP_SOURCES,
           accept: (result) => result.rootTxId !== id,
           signal: hintSignal,
         }),
-      locate: async ({ id: itemId, rootTxId, targetDataOffset, signal: s }) =>
+      locate: async ({
+        id: itemId,
+        rootTxId,
+        targetDataOffset,
+        targetItemOffset,
+        signal: s,
+      }) =>
         offsetsRemoteLocator.locate({
           id: itemId,
           rootTxId,
           rootDataSize: await offsetsRootDataSize(rootTxId, s),
           targetDataOffset,
+          targetItemOffset,
           signal: s,
         }),
     }),

@@ -22,6 +22,7 @@ import bs58 from 'bs58';
 
 import {
   locateFromRemoteHint,
+  offsetsRequestHops,
   parseRemoteHint,
   RemoteLocateOutcome,
   RemoteOffsetsLookup,
@@ -602,6 +603,8 @@ describe('remote offsets over real bundle bytes', () => {
         undefined,
       );
       assert.ok(Date.now() - started < 1000, 'aborted promptly');
+      // The walk stops on the signal, so its slot is free once it settles.
+      await tick();
       assert.equal(lookup.inFlightCount, 0);
       const readsAtDeadline = reads;
       await new Promise((r) => setTimeout(r, 150));
@@ -675,6 +678,55 @@ describe('remote offsets over real bundle bytes', () => {
     );
   });
 
+  it('verifies the copy a hint names by item offset alone', async () => {
+    const bytes = rawBundle([entry(a), entry(b), entry(a)]);
+    const root = newRoot(bytes);
+    const first = 32 + 64 * 3;
+    const second = first + a.getRaw().length + b.getRaw().length;
+    const where = (itemOffset: number) => ({
+      itemOffset,
+      dataOffset: itemOffset + headerOf(a).length,
+    });
+    assert.deepEqual(
+      await locate(a.id, { rootTxId: root, rootOffset: second }),
+      found(root, a, where(second), [root]),
+    );
+    assert.deepEqual(
+      await locate(a.id, { rootTxId: root, rootOffset: first }),
+      found(root, a, where(first), [root]),
+    );
+    // Neither offset: the first copy, by ID.
+    assert.deepEqual(
+      await locate(a.id, { rootTxId: root }),
+      found(root, a, where(first), [root]),
+    );
+    // An offset that is not a copy of the item: a miss, never another copy.
+    assert.deepEqual(
+      await locate(a.id, { rootTxId: root, rootOffset: first + 1 }),
+      { outcome: 'mismatch' },
+    );
+  });
+
+  it('skips an entry too short for the type field without reading its neighbor', async () => {
+    // The neighbor starts with bytes that read as signature type 999.
+    const neighbor = Buffer.concat([
+      Buffer.from([0xe7, 0x03]),
+      randomBytes(100),
+    ]);
+    const id = randomBytes(32).toString('base64url');
+    const root = newRoot(
+      rawBundle([
+        { id, bytes: Buffer.from([0xe7]) },
+        { id: randomBytes(32).toString('base64url'), bytes: neighbor },
+      ]),
+    );
+    const before = decoys;
+    assert.deepEqual(await locate(id, { rootTxId: root }), {
+      outcome: 'not_found',
+    });
+    assert.equal(decoys - before, 1, 'counted as a decoy, not unverifiable');
+  });
+
   it('fails on a short read rather than parsing partial bytes', async () => {
     const root = newRoot(rawBundle([entry(a)]));
     shortRoots.add(root);
@@ -710,6 +762,7 @@ describe('remote offsets over real bundle bytes', () => {
       const missing = randomBytes(32).toString('base64url');
       assert.equal(await lookup.lookup(missing), undefined);
       assert.deepEqual(outcomes, ['timeout']);
+      await tick();
       assert.equal(lookup.inFlightCount, 0);
       const readsAtDeadline = reads;
       await new Promise((r) => setTimeout(r, 200));
@@ -1010,34 +1063,55 @@ describe('RemoteOffsetsLookup', () => {
     assert.equal(outcomes[2], 'rate_limited');
   });
 
-  it('gives up at the deadline, releases the slot, and negative-caches', async () => {
-    const { lookup, signals, outcomes, calls } = createLookup({
+  it('gives up at the deadline and negative-caches, without making the caller wait', async () => {
+    const { lookup, signals, outcomes } = createLookup({
       timeoutMs: 20,
-      maxConcurrency: 1,
-      resolve: (id, signal) => {
-        calls.push(id);
+      resolve: (_id, signal) => {
         signals.push(signal);
         return new Promise(() => undefined); // never settles
       },
     });
     assert.equal(await lookup.lookup(ITEM_ID), undefined);
-    assert.equal(lookup.inFlightCount, 0);
     assert.equal(signals[0].aborted, true);
     assert.deepEqual(outcomes, ['timeout']);
-    // The slot is free for another ID; the timed-out one is cached.
     await lookup.lookup(ITEM_ID);
     assert.equal(outcomes[1], 'negative_cached');
-    const next = lookup.lookup(OTHER_ID);
-    assert.deepEqual(calls, [ITEM_ID, OTHER_ID]);
-    await next;
   });
 
-  it('abandons a lookup when its only client goes away, releasing the slot', async () => {
+  it('a deadline-abandoned lookup holds its slot until its source settles', async () => {
+    const source = deferred<RemoteLocateOutcome>();
+    const { lookup, calls, outcomes } = createLookup({
+      timeoutMs: 20,
+      maxConcurrency: 1,
+      // Ignores the signal, as Turbo and remote CDB64 do.
+      resolve: (id) => {
+        calls.push(id);
+        return calls.length === 1 ? source.promise : Promise.resolve(NOT_FOUND);
+      },
+    });
+    const started = Date.now();
+    assert.equal(await lookup.lookup(ITEM_ID), undefined);
+    assert.ok(Date.now() - started < 1000, 'the caller did not wait');
+    assert.equal(lookup.inFlightCount, 1, 'slot still held');
+    assert.equal(await lookup.lookup(OTHER_ID), undefined);
+    assert.equal(outcomes.at(-1), 'saturated');
+    assert.deepEqual(calls, [ITEM_ID]);
+
+    source.resolve(FOUND);
+    await tick();
+    assert.equal(lookup.inFlightCount, 0, 'released once the source settled');
+    await lookup.lookup(OTHER_ID);
+    assert.deepEqual(calls, [ITEM_ID, OTHER_ID]);
+  });
+
+  it('abandons a lookup when its only client goes away; the slot frees when the source stops', async () => {
     const { lookup, signals, outcomes, calls } = createLookup({
       resolve: (id, signal) => {
         calls.push(id);
         signals.push(signal);
-        return new Promise(() => undefined);
+        return new Promise((_resolve, reject) =>
+          signal.addEventListener('abort', () => reject(signal.reason)),
+        );
       },
     });
     const client = new AbortController();
@@ -1057,6 +1131,24 @@ describe('RemoteOffsetsLookup', () => {
     await retry;
   });
 
+  it('spends no token, cache or coalescing on a non-canonical alias', async () => {
+    let tokens = 0;
+    const { lookup, calls, outcomes } = createLookup({
+      rateLimiter: {
+        tryRemoveTokens: () => {
+          tokens++;
+          return true;
+        },
+      },
+    });
+    const alias = aliasOf(ITEM_ID);
+    assert.equal(lookup.forRequest(alias, 0), undefined);
+    assert.equal(await lookup.lookup(alias), undefined);
+    assert.equal(tokens, 0);
+    assert.deepEqual(calls, []);
+    assert.deepEqual(outcomes, []);
+  });
+
   it('keeps a shared lookup going while another client still waits', async () => {
     const pending = deferred<RemoteLocateOutcome>();
     const { lookup, signals } = createLookup({
@@ -1073,6 +1165,46 @@ describe('RemoteOffsetsLookup', () => {
     assert.equal(signals[0].aborted, false);
     pending.resolve(FOUND);
     assert.deepEqual(await second, LOCATION);
+  });
+});
+
+describe('offsetsRequestHops', () => {
+  it('allows the remote step only for an absent header or a valid zero', () => {
+    assert.equal(offsetsRequestHops(undefined), 0);
+    assert.equal(offsetsRequestHops('0'), 0);
+    assert.equal(offsetsRequestHops('00'), 0);
+    for (const value of [
+      '1',
+      '99999999999999999999',
+      'abc',
+      '',
+      '-0',
+      '0x0',
+      '1.0',
+      '0abc',
+    ]) {
+      assert.equal(offsetsRequestHops(value), 1, value);
+    }
+    assert.equal(offsetsRequestHops(['0', '0']), 1, 'repeated header');
+  });
+
+  it('never offers the remote lookup to a forwarded or malformed request', () => {
+    const { lookup } = createLookup();
+    assert.notEqual(
+      lookup.forRequest(ITEM_ID, offsetsRequestHops(undefined)),
+      undefined,
+    );
+    assert.notEqual(
+      lookup.forRequest(ITEM_ID, offsetsRequestHops('0')),
+      undefined,
+    );
+    for (const value of ['1', '99999999999999999999', 'abc']) {
+      assert.equal(
+        lookup.forRequest(ITEM_ID, offsetsRequestHops(value)),
+        undefined,
+        value,
+      );
+    }
   });
 });
 
@@ -1158,11 +1290,28 @@ describe('offsets response caching', () => {
 });
 
 describe('remote offsets configuration', () => {
+  const DEFAULTED = [
+    'OFFSETS_REMOTE_LOOKUP_ENABLED',
+    'OFFSETS_REMOTE_LOOKUP_SOURCES',
+    'OFFSETS_REMOTE_LOOKUP_MAX_CONCURRENCY',
+    'OFFSETS_REMOTE_LOOKUP_RATE_PER_MINUTE',
+    'OFFSETS_REMOTE_LOOKUP_TIMEOUT_MS',
+    'OFFSETS_REMOTE_NEGATIVE_CACHE_TTL_MS',
+    'OFFSETS_REMOTE_VERIFY_MAX_BYTES',
+  ];
+  /**
+   * Imports a fresh config with the remote offsets settings unset except
+   * `env`, restoring the process environment afterwards.
+   */
   const load = async (env: Record<string, string>) => {
     const saved: Record<string, string | undefined> = {};
-    for (const [key, value] of Object.entries(env)) {
+    for (const key of new Set([...DEFAULTED, ...Object.keys(env)])) {
       saved[key] = process.env[key];
-      process.env[key] = value;
+      if (key in env) {
+        process.env[key] = env[key];
+      } else {
+        delete process.env[key];
+      }
     }
     try {
       return await import(`../config.js?offsets-remote=${Math.random()}`);
@@ -1199,6 +1348,17 @@ describe('remote offsets configuration', () => {
       );
     });
   }
+
+  it('fails startup on a lookup deadline above the Node timer limit', async () => {
+    await assert.rejects(
+      () => load({ OFFSETS_REMOTE_LOOKUP_TIMEOUT_MS: '2147483648' }),
+      /OFFSETS_REMOTE_LOOKUP_TIMEOUT_MS must be at most 2147483647, got: 2147483648/,
+    );
+    const config = await load({
+      OFFSETS_REMOTE_LOOKUP_TIMEOUT_MS: '2147483647',
+    });
+    assert.equal(config.OFFSETS_REMOTE_LOOKUP_TIMEOUT_MS, 2147483647);
+  });
 
   it('fails startup on an unknown or unsafe source', async () => {
     for (const value of ['peers,graphql', 'gateways', ',']) {

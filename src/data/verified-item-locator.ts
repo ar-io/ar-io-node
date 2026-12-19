@@ -65,6 +65,7 @@ interface WalkContext {
   id: string;
   rootTxId: string;
   targetDataOffset?: number;
+  targetItemOffset?: number;
   signal: AbortSignal;
   /** Bundles already walked, by the absolute offset of their payload. */
   visited: Set<number>;
@@ -170,18 +171,23 @@ export class VerifiedItemLocator {
    * @param rootDataSize - the root's data size, bounding the outermost bundle
    * @param targetDataOffset - when given, only items containing this offset
    *   are visited at each level (an offset hint narrows the walk)
+   * @param targetItemOffset - when given, only a table entry starting exactly
+   *   at this offset is a candidate, and only bundles containing it are
+   *   descended into (a hint naming one copy of an item that has several)
    */
   async locate({
     id,
     rootTxId,
     rootDataSize,
     targetDataOffset,
+    targetItemOffset,
     signal,
   }: {
     id: string;
     rootTxId: string;
     rootDataSize: number;
     targetDataOffset?: number;
+    targetItemOffset?: number;
     signal: AbortSignal;
   }): Promise<VerifiedLocateResult> {
     signal.throwIfAborted();
@@ -192,6 +198,7 @@ export class VerifiedItemLocator {
       id,
       rootTxId,
       targetDataOffset,
+      targetItemOffset,
       signal,
       visited: new Set(),
       headerReads: 0,
@@ -306,8 +313,11 @@ export class VerifiedItemLocator {
     }
 
     const target = ctx.targetDataOffset;
+    const targetItem = ctx.targetItemOffset;
     const contains = (itemOffset: number, itemEnd: number) =>
-      target === undefined || (target >= itemOffset && target <= itemEnd);
+      (target === undefined || (target >= itemOffset && target <= itemEnd)) &&
+      (targetItem === undefined ||
+        (targetItem >= itemOffset && targetItem < itemEnd));
     const matches: Candidate[] = [];
     // Entries that may be nested bundles, kept only up to what the header
     // budget could ever read.
@@ -341,12 +351,15 @@ export class VerifiedItemLocator {
           const entryId = slice
             .subarray(i * 64 + 32, i * 64 + 64)
             .toString('base64url');
-          if (entryId === ctx.id) {
+          if (
+            entryId === ctx.id &&
+            (targetItem === undefined || targetItem === itemOffset)
+          ) {
             // The item itself: never descended into, even when a bundle.
             if (matches.length <= this.maxCandidates) {
               matches.push({ itemOffset, itemSize: size, path });
             }
-          } else if (size >= MIN_BINARY_SIZE) {
+          } else if (entryId !== ctx.id && size >= MIN_BINARY_SIZE) {
             if (nested.length < nestedBudget) {
               nested.push({ itemOffset, itemSize: size });
             } else {
@@ -385,7 +398,10 @@ export class VerifiedItemLocator {
         isBundleHeader(header.signedFields)
       ) {
         const payloadStart = entry.itemOffset + header.headerSize;
-        if (target === undefined || target >= payloadStart) {
+        if (
+          (target === undefined || target >= payloadStart) &&
+          (targetItem === undefined || targetItem >= payloadStart)
+        ) {
           yield* this.walk(
             ctx,
             payloadStart,
@@ -423,6 +439,11 @@ export class VerifiedItemLocator {
       ctx.signal.throwIfAborted();
       // A signature type the header parser does not know cannot be checked;
       // anything else that does not parse is not the item.
+      // An entry too short to hold the type field is not the item; never
+      // read past the candidate into its neighbor.
+      if (candidate.itemSize < 2) {
+        return { outcome: 'decoy' };
+      }
       try {
         const type = byteArrayToLong(
           await this.read(ctx, candidate.itemOffset, 2),

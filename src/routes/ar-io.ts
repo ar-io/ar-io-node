@@ -40,7 +40,7 @@ import {
   indexesToAdvertise,
 } from './upstream-published-indexes.js';
 import { buildGatewayPeers, buildSelfEntry } from './ar-io-peers-builder.js';
-import { parseGqlHops } from '../lib/gql-hops.js';
+import { offsetsRequestHops } from './ar-io-offsets-remote.js';
 
 const arweave = Arweave.init({});
 
@@ -343,7 +343,7 @@ arIoRouter.get('/ar-io/offsets/:id', async (req: Request, res: Response) => {
     // goes away, so a lookup nobody waits for any more is abandoned.
     const lookupRemote = system.offsetsRemoteLookup.forRequest(
       id,
-      parseGqlHops(req.headers[headerNames.hops.toLowerCase()]),
+      offsetsRequestHops(req.headers[headerNames.hops.toLowerCase()]),
       clientGone.signal,
       attributes?.rootTransactionId,
     );

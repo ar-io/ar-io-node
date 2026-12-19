@@ -808,6 +808,13 @@ export const OFFSETS_REMOTE_LOOKUP_TIMEOUT_MS = env.positiveIntOrDefault(
   'OFFSETS_REMOTE_LOOKUP_TIMEOUT_MS',
   10000,
 );
+// Node replaces a timer delay above 2^31 - 1 ms with 1 ms, which would abort
+// every lookup at once.
+if (OFFSETS_REMOTE_LOOKUP_TIMEOUT_MS > 2147483647) {
+  throw new Error(
+    `OFFSETS_REMOTE_LOOKUP_TIMEOUT_MS must be at most 2147483647, got: ${OFFSETS_REMOTE_LOOKUP_TIMEOUT_MS}`,
+  );
+}
 
 // Largest data item (header + payload) the remote offsets lookup will
 // authenticate by streaming it from Arweave chunks to verify its signature;

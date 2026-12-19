@@ -77,6 +77,11 @@ export type LocateInIndex = (args: {
   rootTxId: string;
   /** The hint's payload offset, to read only the items containing it. */
   targetDataOffset?: number;
+  /**
+   * The hint's item (header) offset: only the entry starting there is a
+   * candidate, so a hint naming one copy of an item verifies that copy.
+   */
+  targetItemOffset?: number;
   signal: AbortSignal;
 }) => Promise<VerifiedLocateResult>;
 
@@ -136,6 +141,7 @@ export async function locateFromRemoteHint({
     id,
     rootTxId: hint.rootTxId,
     targetDataOffset: claimed.rootDataOffset,
+    targetItemOffset: claimed.rootOffset,
     signal,
   });
   const located = result.outcome === 'found' ? result.location : undefined;
@@ -186,6 +192,26 @@ export async function locateFromRemoteHint({
       dataSize: result.location.dataSize,
     },
   };
+}
+
+/**
+ * The hop count the offsets route passes to
+ * {@link RemoteOffsetsLookup.forRequest}, from the raw `X-AR-IO-Hops` header:
+ * 0 only when the header is absent or exactly a decimal zero, else 1. Any
+ * positive count (however large, never converted to a number), a malformed
+ * value or a repeated header is treated as forwarded, so it never triggers
+ * the remote step. GraphQL keeps its own parser (`parseGqlHops`).
+ */
+export function offsetsRequestHops(
+  value: string | string[] | undefined,
+): 0 | 1 {
+  if (value === undefined) {
+    return 0;
+  }
+  if (typeof value !== 'string') {
+    return 1;
+  }
+  return /^\s*0+\s*$/.test(value) ? 0 : 1;
 }
 
 /** Why a remote offsets lookup was not made, or how it ended. */
@@ -290,6 +316,7 @@ export class RemoteOffsetsLookup {
   private readonly positiveCache?: LRUCache<string, IndexedRemoteLocation>;
   private readonly rateLimiter?: { tryRemoveTokens(count: number): boolean };
   private readonly inFlight = new Map<string, InFlight>();
+  private slotsHeld = 0;
 
   constructor({
     enabled,
@@ -373,7 +400,10 @@ export class RemoteOffsetsLookup {
     signal?: AbortSignal,
     localRootTxId?: string,
   ): (() => Promise<IndexedRemoteLocation | undefined>) | undefined {
-    if (!this.enabled || hops > 0) {
+    // A non-canonical alias of an ID never reaches the remote step (its hint
+    // would be rejected anyway), so it spends no token: the local answer
+    // stands, as before.
+    if (!this.enabled || hops > 0 || !isCanonicalId(id)) {
       return undefined;
     }
     return async () => {
@@ -395,7 +425,7 @@ export class RemoteOffsetsLookup {
     id: string,
     signal?: AbortSignal,
   ): Promise<IndexedRemoteLocation | undefined> {
-    if (!this.enabled || signal?.aborted === true) {
+    if (!this.enabled || signal?.aborted === true || !isCanonicalId(id)) {
       return undefined;
     }
     const cached = this.positiveCache?.get(id);
@@ -437,13 +467,12 @@ export class RemoteOffsetsLookup {
     return this.wait(entry, signal);
   }
 
-  /** Lookups in flight and not abandoned, each holding a concurrency slot. */
+  /**
+   * Concurrency slots held: lookups whose source work has not settled yet,
+   * including work abandoned at the deadline or by every client.
+   */
   get inFlightCount(): number {
-    let count = 0;
-    for (const entry of this.inFlight.values()) {
-      if (!entry.controller.signal.aborted) count++;
-    }
-    return count;
+    return this.slotsHeld;
   }
 
   /**
@@ -481,12 +510,19 @@ export class RemoteOffsetsLookup {
     let outcome: RemoteOffsetsOutcome;
     let location: IndexedRemoteLocation | undefined;
     try {
-      // Raced with the abort, so a source that ignores the signal cannot
-      // hold the slot past the deadline.
-      const result = await untilAborted(
-        this.resolve(id, controller.signal),
-        controller.signal,
+      // The work holds a concurrency slot until it settles, even after the
+      // deadline or every client has abandoned it: some sources (Turbo,
+      // remote CDB64) do not stop on the signal, and their work still counts
+      // against OFFSETS_REMOTE_LOOKUP_MAX_CONCURRENCY. Such work is bounded
+      // only by the source's own timeouts. The waiters are not held: the
+      // answer is raced with the abort.
+      this.slotsHeld++;
+      const work = (async () => this.resolve(id, controller.signal))();
+      work.then(
+        () => this.slotsHeld--,
+        () => this.slotsHeld--,
       );
+      const result = await untilAborted(work, controller.signal);
       if (result === undefined) {
         outcome = timedOut ? 'timeout' : 'aborted';
       } else {
