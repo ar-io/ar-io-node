@@ -73,6 +73,9 @@ interface WalkContext {
   walkLimitHit: boolean;
 }
 
+/** Bundle table entries read (and searched) per slice. */
+const TABLE_SLICE_ENTRIES = 4096;
+
 const isBundleHeader = (fields: DataItemSignedFields): boolean => {
   if (fields.tagsBytes.length === 0) {
     return false;
@@ -97,15 +100,18 @@ const isBundleHeader = (fields: DataItemSignedFields): boolean => {
  * bundles, and checks every table against its bounds: the entries' sizes
  * must fit in the bundle's payload, and the outermost bundle in the root's
  * data size. A table's IDs are only claims, so every entry naming the item is
- * a candidate, in the order the walk meets them, and each is authenticated
- * in turn: the header's signature must hash to the ID, and the signature must
- * verify over the item's header fields and its full payload, streamed from
- * the root and hashed incrementally (never buffered). The first candidate
- * that verifies is the answer; the others are decoys, skipped.
+ * a candidate: first those in a bundle's own table (found by comparing the
+ * table's IDs, with no header read), then those in its nested bundles. Each
+ * is authenticated in turn: the header's signature must hash to the ID, and
+ * the signature must verify over the item's header fields and its full
+ * payload, streamed from the root and hashed incrementally (never buffered).
+ * The first candidate that verifies is the answer; the others are decoys,
+ * skipped.
  *
  * Bounded per lookup: at most `maxCandidates` candidates are verified, at
- * most `maxHeaderReads` headers are read to find nested bundles, and an item
- * larger than `verifyMaxBytes` is not verified. Every read takes `signal`.
+ * most `maxHeaderReads` headers are read to find nested bundles, a table of
+ * more than `maxBundleItems` entries is not read, and an item larger than
+ * `verifyMaxBytes` is not verified. Every read takes `signal`.
  */
 export class VerifiedItemLocator {
   private readonly log: winston.Logger;
@@ -118,6 +124,7 @@ export class VerifiedItemLocator {
   ) => Promise<ParsedItemHeader>;
   private readonly maxCandidates: number;
   private readonly maxHeaderReads: number;
+  private readonly maxBundleItems: number;
   private readonly verifyMaxBytes: number;
   private readonly onDecoySkipped?: () => void;
 
@@ -127,6 +134,7 @@ export class VerifiedItemLocator {
     parseHeader,
     maxCandidates = 4,
     maxHeaderReads = 256,
+    maxBundleItems = 100_000,
     verifyMaxBytes,
     onDecoySkipped,
   }: {
@@ -142,6 +150,8 @@ export class VerifiedItemLocator {
     ) => Promise<ParsedItemHeader>;
     maxCandidates?: number;
     maxHeaderReads?: number;
+    /** Bundle tables with more entries are not read (6.4 MB at 100,000). */
+    maxBundleItems?: number;
     verifyMaxBytes: number;
     /** Told about each candidate that failed authentication. */
     onDecoySkipped?: () => void;
@@ -151,6 +161,7 @@ export class VerifiedItemLocator {
     this.parseHeader = parseHeader;
     this.maxCandidates = maxCandidates;
     this.maxHeaderReads = maxHeaderReads;
+    this.maxBundleItems = maxBundleItems;
     this.verifyMaxBytes = verifyMaxBytes;
     this.onDecoySkipped = onDecoySkipped;
   }
@@ -250,7 +261,17 @@ export class VerifiedItemLocator {
 
   /**
    * Yields the entries naming `ctx.id` in the bundle whose payload spans
-   * `[start, end)` of the root, then in its nested bundles, in table order.
+   * `[start, end)` of the root: first every match in this bundle's own table
+   * (compared by the table's IDs, with no header read), then, only when the
+   * consumer asks for more, matches in its nested bundles, in table order.
+   *
+   * The table is read in slices of {@link TABLE_SLICE_ENTRIES} entries,
+   * never whole, checking the signal and yielding to the event loop between
+   * slices. A table of more than `maxBundleItems` entries is not read.
+   *
+   * With an offset hint, an item "contains" the target from its first byte
+   * through its end inclusive, so an item with an empty payload (whose
+   * payload offset is its end) is still matched.
    */
   private async *walk(
     ctx: WalkContext,
@@ -267,78 +288,115 @@ export class VerifiedItemLocator {
       return;
     }
     const count = byteArrayToLong(await this.read(ctx, start, 32));
+    if (!Number.isSafeInteger(count) || count < 0) {
+      ctx.invalidIndex = true;
+      return;
+    }
+    if (count > this.maxBundleItems) {
+      ctx.walkLimitHit = true;
+      return;
+    }
     const tableEnd = start + 32 + 64 * count;
-    if (!Number.isSafeInteger(count) || count < 0 || tableEnd > end) {
+    if (tableEnd > end) {
       ctx.invalidIndex = true;
       return;
     }
     if (count === 0) {
       return;
     }
-    const table = await this.read(ctx, start + 32, 64 * count);
-    const entries: { size: number; id: string }[] = [];
-    let total = 0;
-    for (let i = 0; i < count; i++) {
-      const entry = table.subarray(i * 64, i * 64 + 64);
-      const size = byteArrayToLong(entry.subarray(0, 32));
-      if (!Number.isSafeInteger(size) || size < 0) {
-        ctx.invalidIndex = true;
-        return;
-      }
-      total += size;
-      entries.push({
-        size,
-        id: Buffer.from(entry.subarray(32, 64)).toString('base64url'),
-      });
-    }
-    // The entries must fit in the bundle's payload (and so in the root).
-    if (!Number.isSafeInteger(total) || tableEnd + total > end) {
-      ctx.invalidIndex = true;
-      return;
-    }
 
+    const target = ctx.targetDataOffset;
+    const contains = (itemOffset: number, itemEnd: number) =>
+      target === undefined || (target >= itemOffset && target <= itemEnd);
+    const matches: Candidate[] = [];
+    // Entries that may be nested bundles, kept only up to what the header
+    // budget could ever read.
+    const nestedBudget = Math.max(0, this.maxHeaderReads - ctx.headerReads);
+    const nested: { itemOffset: number; itemSize: number }[] = [];
+    let nestedOverflow = false;
     let itemOffset = tableEnd;
-    for (const entry of entries) {
-      const itemEnd = itemOffset + entry.size;
-      const target = ctx.targetDataOffset;
-      if (target === undefined || (target >= itemOffset && target < itemEnd)) {
-        if (entry.id === ctx.id) {
-          // The item itself: never descended into, even when it is a bundle.
-          yield { itemOffset, itemSize: entry.size, path };
-        } else if (entry.size >= MIN_BINARY_SIZE) {
-          if (ctx.headerReads >= this.maxHeaderReads) {
-            ctx.walkLimitHit = true;
-            return;
-          }
-          ctx.headerReads++;
-          let header: ParsedItemHeader | undefined;
-          try {
-            header = await this.parseHeader(
-              ctx.rootTxId,
-              itemOffset,
-              entry.size,
-              ctx.signal,
-            );
-          } catch {
-            ctx.signal.throwIfAborted();
-            header = undefined;
-          }
-          if (
-            header !== undefined &&
-            header.headerSize < entry.size &&
-            isBundleHeader(header.signedFields)
-          ) {
-            const payloadStart = itemOffset + header.headerSize;
-            if (target === undefined || target >= payloadStart) {
-              yield* this.walk(ctx, payloadStart, itemEnd, [
-                ...path,
-                header.id,
-              ]);
+    for (let first = 0; first < count; first += TABLE_SLICE_ENTRIES) {
+      if (first > 0) {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      }
+      const sliceCount = Math.min(TABLE_SLICE_ENTRIES, count - first);
+      const slice = await this.read(
+        ctx,
+        start + 32 + 64 * first,
+        64 * sliceCount,
+      );
+      for (let i = 0; i < sliceCount; i++) {
+        const size = byteArrayToLong(slice.subarray(i * 64, i * 64 + 32));
+        if (!Number.isSafeInteger(size) || size < 0) {
+          ctx.invalidIndex = true;
+          return;
+        }
+        const itemEnd = itemOffset + size;
+        // The entries must fit in the bundle's payload (and so in the root).
+        if (itemEnd > end) {
+          ctx.invalidIndex = true;
+          return;
+        }
+        if (contains(itemOffset, itemEnd)) {
+          const entryId = slice
+            .subarray(i * 64 + 32, i * 64 + 64)
+            .toString('base64url');
+          if (entryId === ctx.id) {
+            // The item itself: never descended into, even when a bundle.
+            if (matches.length <= this.maxCandidates) {
+              matches.push({ itemOffset, itemSize: size, path });
+            }
+          } else if (size >= MIN_BINARY_SIZE) {
+            if (nested.length < nestedBudget) {
+              nested.push({ itemOffset, itemSize: size });
+            } else {
+              nestedOverflow = true;
             }
           }
         }
+        itemOffset = itemEnd;
       }
-      itemOffset = itemEnd;
+    }
+
+    yield* matches;
+
+    for (const entry of nested) {
+      ctx.signal.throwIfAborted();
+      if (ctx.headerReads >= this.maxHeaderReads) {
+        ctx.walkLimitHit = true;
+        return;
+      }
+      ctx.headerReads++;
+      let header: ParsedItemHeader | undefined;
+      try {
+        header = await this.parseHeader(
+          ctx.rootTxId,
+          entry.itemOffset,
+          entry.itemSize,
+          ctx.signal,
+        );
+      } catch {
+        ctx.signal.throwIfAborted();
+        header = undefined;
+      }
+      if (
+        header !== undefined &&
+        header.headerSize < entry.itemSize &&
+        isBundleHeader(header.signedFields)
+      ) {
+        const payloadStart = entry.itemOffset + header.headerSize;
+        if (target === undefined || target >= payloadStart) {
+          yield* this.walk(
+            ctx,
+            payloadStart,
+            entry.itemOffset + entry.itemSize,
+            [...path, header.id],
+          );
+        }
+      }
+    }
+    if (nestedOverflow) {
+      ctx.walkLimitHit = true;
     }
   }
 
@@ -363,6 +421,18 @@ export class VerifiedItemLocator {
       );
     } catch {
       ctx.signal.throwIfAborted();
+      // A signature type the header parser does not know cannot be checked;
+      // anything else that does not parse is not the item.
+      try {
+        const type = byteArrayToLong(
+          await this.read(ctx, candidate.itemOffset, 2),
+        );
+        if (!isSupportedSignatureType(type)) {
+          return { outcome: 'unverifiable' };
+        }
+      } catch {
+        ctx.signal.throwIfAborted();
+      }
       return { outcome: 'decoy' };
     }
     const dataSize = candidate.itemSize - header.headerSize;

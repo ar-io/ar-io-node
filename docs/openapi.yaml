@@ -812,9 +812,16 @@ paths:
         once the item's ANS-104 signature verifies over its full contents;
         the offsets, `size`, `dataSize` and `path` are the ones it found,
         never the hint's. A hint whose offsets or sizes disagree is a 404.
-        Requests with `X-AR-IO-Hops` of 1 or more never trigger this lookup
-        (peers send it when asking); responses vary on that header, and a
-        404 the lookup was offered for is sent `no-store`.
+        Such an answer carries `path` only for an item in the root bundle's
+        own table (`[rootTxId]`); for a nested item it is omitted, since the
+        intermediate bundle IDs are not authenticated and the root-relative
+        offsets suffice. Requests with `X-AR-IO-Hops` of 1 or more never
+        trigger this lookup; responses vary on that header, and a 404 the
+        lookup was offered for is sent `no-store`. Loop prevention depends on
+        peers sending `X-AR-IO-Hops` (`PeersRootTxIndex` does from this
+        release; older peers do not), so list in `PEERS_ROOT_TX_URLS` only
+        gateways or indexers under your own control; fan-out through older
+        peers is bounded only by their rate limits.
 
         Offsets resolve for any data item this node has unbundled and indexed,
         or that an installed CDB64 index covers, even when none of its bytes

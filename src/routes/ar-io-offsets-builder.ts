@@ -277,7 +277,7 @@ async function resolveRemoteRootTxOffsets({
   }
   const offsets: RootTxOffsetsResponse = {
     rootTxId: located.rootTxId,
-    path: [...located.path],
+    path: located.path === undefined ? undefined : [...located.path],
     rootOffset: located.rootOffset,
     rootDataOffset: located.rootDataOffset,
     size: located.size,
@@ -305,8 +305,11 @@ async function resolveRemoteRootTxOffsets({
  */
 export interface IndexedRemoteLocation {
   rootTxId: string;
-  /** `[rootTxId, ...nested bundles]`, as the index walk took it. */
-  path: string[];
+  /**
+   * `[rootTxId]` for an item in the root bundle's own table; omitted for a
+   * nested item, whose intermediate bundle IDs are not authenticated.
+   */
+  path?: string[];
   rootOffset: number;
   rootDataOffset: number;
   /** Total item size (header + payload), from the bundle index. */
@@ -335,8 +338,7 @@ export function isCanonicalId(value: unknown): value is string {
  * Structural checks on an {@link IndexedRemoteLocation} before it is
  * answered: a canonical root other than `id`; safe non-negative integer
  * offsets with a non-empty header between them; `size` the header plus
- * `dataSize`; a path of canonical IDs starting at the root and not naming
- * `id`.
+ * `dataSize`; a path, when present, exactly `[rootTxId]`.
  */
 export function isIndexedRemoteLocation(
   id: string,
@@ -355,11 +357,8 @@ export function isIndexedRemoteLocation(
     isOffset(size) &&
     isOffset(dataSize) &&
     size === rootDataOffset - rootOffset + dataSize &&
-    Array.isArray(path) &&
-    path.length > 0 &&
-    path[0] === rootTxId &&
-    path.every(isCanonicalId) &&
-    !path.includes(id)
+    (path === undefined ||
+      (Array.isArray(path) && path.length === 1 && path[0] === rootTxId))
   );
 }
 

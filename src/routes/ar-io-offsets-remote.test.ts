@@ -12,6 +12,7 @@ import express from 'express';
 import request from 'supertest';
 import {
   DataItem,
+  ArweaveSigner,
   SIG_CONFIG,
   SolanaSigner,
   createData,
@@ -109,6 +110,9 @@ describe('remote offsets over real bundle bytes', () => {
   };
   let reads = 0;
   let readDelayMs = 0;
+  let largestRead = 0;
+  /** Roots whose reads come back a byte short. */
+  const shortRoots = new Set<string>();
   const chain: ContiguousDataSource = {
     async getData({
       id,
@@ -140,7 +144,11 @@ describe('remote offsets over real bundle bytes', () => {
       if (end > bytes.length) {
         throw new Error('Read past the end of the root');
       }
-      const slice = bytes.subarray(start, end);
+      largestRead = Math.max(largestRead, end - start);
+      const slice = bytes.subarray(
+        start,
+        shortRoots.has(id) ? Math.max(start, end - 1) : end,
+      );
       return {
         stream: Readable.from([slice]),
         size: slice.length,
@@ -152,13 +160,26 @@ describe('remote offsets over real bundle bytes', () => {
   };
   const ans104 = new Ans104OffsetSource({ log, dataSource: chain });
   let decoys = 0;
-  const locatorWith = (verifyMaxBytes = 104857600) =>
+  type LocatorOptions = {
+    verifyMaxBytes?: number;
+    maxCandidates?: number;
+    maxHeaderReads?: number;
+    maxBundleItems?: number;
+  };
+  let headerReads = 0;
+  const locatorWith = ({
+    verifyMaxBytes = 104857600,
+    ...limits
+  }: LocatorOptions = {}) =>
     new VerifiedItemLocator({
       log,
       dataSource: chain,
-      parseHeader: (root, offset, size, signal) =>
-        ans104.parseDataItemHeader(root, offset, size, signal),
+      parseHeader: (root, offset, size, signal) => {
+        headerReads++;
+        return ans104.parseDataItemHeader(root, offset, size, signal);
+      },
       verifyMaxBytes,
+      ...limits,
       onDecoySkipped: () => {
         decoys++;
       },
@@ -167,11 +188,11 @@ describe('remote offsets over real bundle bytes', () => {
     id: string,
     hint: RootTxLookupResult | undefined,
     {
-      verifyMaxBytes,
       rootDataSize,
-    }: { verifyMaxBytes?: number; rootDataSize?: number } = {},
+      ...limits
+    }: LocatorOptions & { rootDataSize?: number } = {},
   ) => {
-    const locator = locatorWith(verifyMaxBytes);
+    const locator = locatorWith(limits);
     return locateFromRemoteHint({
       id,
       lookupHint: async () => hint,
@@ -233,7 +254,7 @@ describe('remote offsets over real bundle bytes', () => {
     root: string,
     d: DataItem,
     where: { itemOffset: number; dataOffset: number },
-    path: string[],
+    path: string[] | undefined,
   ) => ({
     outcome: 'found',
     location: {
@@ -265,7 +286,8 @@ describe('remote offsets over real bundle bytes', () => {
   });
 
   it("answers a nested item with the path the walk took, never the hint's", async () => {
-    const expected = found(honest, n1, at.n1, [honest, nested.id]);
+    // Nested: no path (its intermediate IDs are not authenticated).
+    const expected = found(honest, n1, at.n1, undefined);
     assert.deepEqual(
       await locate(n1.id, {
         rootTxId: honest,
@@ -334,6 +356,27 @@ describe('remote offsets over real bundle bytes', () => {
     assert.equal(decoys - before, 1, 'the forged entry was a skipped decoy');
   });
 
+  it('PoC 2 (top level): an honest root answers the real location past an earlier decoy entry', async () => {
+    const forgedItem = Buffer.concat([headerOf(victim), Buffer.from('decoy')]);
+    const bytes = rawBundle([
+      { id: victim.id, bytes: forgedItem },
+      entry(victim),
+    ]);
+    const root = newRoot(bytes);
+    const itemOffset = 32 + 64 * 2 + forgedItem.length;
+    const before = decoys;
+    assert.deepEqual(
+      await locate(victim.id, { rootTxId: root }),
+      found(
+        root,
+        victim,
+        { itemOffset, dataOffset: itemOffset + headerOf(victim).length },
+        [root],
+      ),
+    );
+    assert.equal(decoys - before, 1);
+  });
+
   it('PoC 2: an honest root answers the real location past an earlier nested decoy', async () => {
     const forgedItem = Buffer.concat([headerOf(victim), Buffer.from('decoy')]);
     const decoyBundle = await sign(
@@ -353,7 +396,8 @@ describe('remote offsets over real bundle bytes', () => {
         [root],
       ),
     );
-    assert.equal(decoys - before, 1);
+    // The root's own table names the item, so the nested decoy is never read.
+    assert.equal(decoys - before, 0);
   });
 
   it('walks two nested bundles listed under the same table ID (visited is by offset)', async () => {
@@ -377,7 +421,7 @@ describe('remote offsets over real bundle bytes', () => {
         root,
         victim,
         { itemOffset, dataOffset: itemOffset + headerOf(victim).length },
-        [root, realBundle.id],
+        undefined,
       ),
     );
   });
@@ -442,6 +486,199 @@ describe('remote offsets over real bundle bytes', () => {
         { rootDataSize: 1000 },
       ),
     );
+  });
+
+  it('answers an item with an empty payload from a correct offsets hint', async () => {
+    const empty = await sign('');
+    assert.equal(empty.rawData.length, 0);
+    const top = newRoot(rawBundle([entry(a), entry(empty)]));
+    const itemOffset = 32 + 64 * 2 + a.getRaw().length;
+    const where = {
+      itemOffset,
+      dataOffset: itemOffset + headerOf(empty).length,
+    };
+    assert.deepEqual(
+      await locate(empty.id, {
+        rootTxId: top,
+        rootOffset: where.itemOffset,
+        rootDataOffset: where.dataOffset,
+        size: empty.getRaw().length,
+        dataSize: 0,
+      }),
+      found(top, empty, where, [top]),
+    );
+
+    // Nested, last in its bundle, which is last in the root: the payload
+    // offset is the end of the item, of its bundle and of the root.
+    const inner = await sign(rawBundle([entry(n1), entry(empty)]), true);
+    const root = newRoot(rawBundle([entry(a), entry(inner)]));
+    const innerStart = 32 + 64 * 2 + a.getRaw().length;
+    const emptyStart =
+      innerStart + headerOf(inner).length + 32 + 64 * 2 + n1.getRaw().length;
+    const nestedWhere = {
+      itemOffset: emptyStart,
+      dataOffset: emptyStart + headerOf(empty).length,
+    };
+    assert.equal(nestedWhere.dataOffset, roots.get(root)!.length);
+    assert.deepEqual(
+      await locate(empty.id, {
+        rootTxId: root,
+        rootOffset: nestedWhere.itemOffset,
+        rootDataOffset: nestedWhere.dataOffset,
+      }),
+      found(root, empty, nestedWhere, undefined),
+    );
+  });
+
+  it('finds a root-only hinted item past 300 fillers by table ID, reading no filler header', async () => {
+    const fillers = await Promise.all(
+      Array.from({ length: 300 }, (_, i) => sign(`filler ${i}`)),
+    );
+    const root = newRoot(rawBundle([...fillers.map(entry), entry(victim)]));
+    const itemOffset =
+      32 + 64 * 301 + fillers.reduce((sum, f) => sum + f.getRaw().length, 0);
+    const before = headerReads;
+    assert.deepEqual(
+      await locate(victim.id, { rootTxId: root }),
+      found(
+        root,
+        victim,
+        { itemOffset, dataOffset: itemOffset + headerOf(victim).length },
+        [root],
+      ),
+    );
+    assert.equal(headerReads - before, 1, "only the candidate's header");
+  });
+
+  it('does not read a table over the entry cap', async () => {
+    const huge = Buffer.alloc(32 + 64);
+    le32(200_000).copy(huge, 0);
+    const root = newRoot(huge);
+    const before = reads;
+    assert.deepEqual(
+      await locate(a.id, { rootTxId: root }, { rootDataSize: 1e12 }),
+      { outcome: 'walk_limit' },
+    );
+    assert.equal(reads - before, 1, 'only the count was read');
+  });
+
+  it('reads a large table in bounded slices and stops at the deadline', async () => {
+    const count = 90_000;
+    const bytes = Buffer.alloc(32 + 64 * count);
+    le32(count).copy(bytes, 0);
+    for (let i = 0; i < count; i++) {
+      randomBytes(32).copy(bytes, 32 + 64 * i + 32);
+    }
+    const root = newRoot(bytes);
+    largestRead = 0;
+    const missing = randomBytes(32).toString('base64url');
+    assert.deepEqual(await locate(missing, { rootTxId: root }), {
+      outcome: 'not_found',
+    });
+    assert.ok(largestRead <= 64 * 4096, `largest read ${largestRead}`);
+
+    const locator = locatorWith();
+    const lookup = new RemoteOffsetsLookup({
+      enabled: true,
+      maxConcurrency: 1,
+      negativeCacheTtlMs: 30_000,
+      timeoutMs: 60,
+      ratePerMinute: 120,
+      resolve: (id, signal) =>
+        locateFromRemoteHint({
+          id,
+          signal,
+          lookupHint: async () => ({ rootTxId: root }),
+          locate: (args) =>
+            locator.locate({ ...args, rootDataSize: bytes.length }),
+        }),
+    });
+    readDelayMs = 20;
+    try {
+      const started = Date.now();
+      const readsBefore = reads;
+      assert.equal(
+        await lookup.lookup(randomBytes(32).toString('base64url')),
+        undefined,
+      );
+      assert.ok(Date.now() - started < 1000, 'aborted promptly');
+      assert.equal(lookup.inFlightCount, 0);
+      const readsAtDeadline = reads;
+      await new Promise((r) => setTimeout(r, 150));
+      assert.equal(reads, readsAtDeadline);
+      assert.ok(readsAtDeadline - readsBefore < Math.ceil(count / 4096));
+    } finally {
+      readDelayMs = 0;
+    }
+  });
+
+  it('verifies an RSA (Arweave, type 1) item', async () => {
+    const { privateKey } = generateKeyPairSync('rsa', {
+      modulusLength: 4096,
+      publicExponent: 65537,
+    });
+    const jwk = privateKey.export({ format: 'jwk' }) as any;
+    const rsa = new ArweaveSigner(jwk);
+    const item = createData('signed with RSA', rsa);
+    await item.sign(rsa);
+    assert.equal(item.signatureType, 1);
+    const root = newRoot(rawBundle([entry(a), entry(item)]));
+    const itemOffset = 32 + 64 * 2 + a.getRaw().length;
+    assert.deepEqual(
+      await locate(item.id, { rootTxId: root }),
+      found(
+        root,
+        item,
+        { itemOffset, dataOffset: itemOffset + headerOf(item).length },
+        [root],
+      ),
+    );
+    // And the Ed25519 items above went through the native verifier (type 2).
+    assert.equal(a.signatureType, 2);
+  });
+
+  it('counts a signature type the header parser does not know as unverifiable', async () => {
+    const item = Buffer.concat([
+      Buffer.from([0xe7, 0x03]), // type 999
+      randomBytes(200),
+    ]);
+    const id = randomBytes(32).toString('base64url');
+    const root = newRoot(rawBundle([{ id, bytes: item }]));
+    assert.deepEqual(await locate(id, { rootTxId: root }), {
+      outcome: 'unverifiable',
+    });
+  });
+
+  it('stops at the candidate and header-read limits', async () => {
+    const forgedItem = Buffer.concat([headerOf(victim), Buffer.from('x')]);
+    const twoDecoys = newRoot(
+      rawBundle([
+        { id: victim.id, bytes: forgedItem },
+        { id: victim.id, bytes: forgedItem },
+      ]),
+    );
+    assert.deepEqual(
+      await locate(victim.id, { rootTxId: twoDecoys }, { maxCandidates: 1 }),
+      { outcome: 'walk_limit' },
+    );
+
+    const first = await sign(rawBundle([entry(a)]), true);
+    const second = await sign(rawBundle([entry(victim)]), true);
+    const root = newRoot(rawBundle([entry(first), entry(second)]));
+    assert.deepEqual(
+      await locate(victim.id, { rootTxId: root }, { maxHeaderReads: 1 }),
+      { outcome: 'walk_limit' },
+    );
+    assert.equal(
+      (await locate(victim.id, { rootTxId: root })).outcome,
+      'found',
+    );
+  });
+
+  it('fails on a short read rather than parsing partial bytes', async () => {
+    const root = newRoot(rawBundle([entry(a)]));
+    shortRoots.add(root);
+    await assert.rejects(() => locate(a.id, { rootTxId: root }), /Short read/);
   });
 
   it('a real walk aborted by the deadline releases the slot and stops reading', async () => {

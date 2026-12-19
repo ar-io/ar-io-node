@@ -175,7 +175,11 @@ export async function locateFromRemoteHint({
     outcome: 'found',
     location: {
       rootTxId: hint.rootTxId,
-      path: result.location.path,
+      // Intermediate nested-bundle IDs come from headers that are not
+      // authenticated, so only a top-level item's path ([root]) is passed on;
+      // the root-relative offsets are enough for a nested one.
+      path:
+        result.location.path.length === 1 ? result.location.path : undefined,
       rootOffset: result.location.itemOffset,
       rootDataOffset: result.location.dataOffset,
       size: result.location.itemSize,

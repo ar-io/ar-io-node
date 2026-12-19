@@ -48,7 +48,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   verifies over its full contents (up to `OFFSETS_REMOTE_VERIFY_MAX_BYTES`),
   so gateway cores no longer answer 404 for items their indexer unbundled
   minutes ago. A hint whose offsets disagree with the index is a 404, and
-  such 404s are sent `no-store`. Opt in with
+  such 404s are sent `no-store`. For a nested item the answer omits
+  `path`, whose intermediate bundle IDs are not authenticated. Loop
+  prevention relies on peers sending `X-AR-IO-Hops`, which releases before
+  this one do not, so the peers asked should be gateways or indexers under
+  the operator's own control. Opt in with
   `OFFSETS_REMOTE_LOOKUP_ENABLED=true`; requests that came through another
   gateway (`X-AR-IO-Hops` >= 1, which the `peers` source now sends) never
   trigger it. Lookups have their own rate limit
