@@ -437,6 +437,35 @@ describe('CompositeRootTxIndex', () => {
     assert.equal(peers.calls, 1);
   });
 
+  it('opts.signal is passed to the indexes, and an aborted one stops the lookup', async () => {
+    const seen: unknown[] = [];
+    const holder = {
+      PeersRootTxIndex: class {
+        async getRootTx(...args: unknown[]) {
+          seen.push(args);
+          return undefined;
+        }
+      },
+    };
+    const peers = new holder.PeersRootTxIndex() as unknown as DataItemRootIndex;
+    const composite = new CompositeRootTxIndex({
+      log,
+      indexes: [peers],
+      circuitBreakerOptions: stableBreakerOptions,
+    });
+
+    await composite.getRootTx(ID);
+    const controller = new AbortController();
+    await composite.getRootTx(ID, { signal: controller.signal });
+    assert.deepEqual(seen, [[ID], [ID, { signal: controller.signal }]]);
+
+    controller.abort();
+    await assert.rejects(() =>
+      composite.getRootTx(ID, { signal: controller.signal }),
+    );
+    assert.equal(seen.length, 2);
+  });
+
   it('opts.sources with no listed index resolves nothing', async () => {
     const db = makeIndex('StandaloneSqlite', { rootTxId: 'root-d' });
 

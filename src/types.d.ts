@@ -1434,6 +1434,12 @@ export interface GetRootTxOptions {
    * configured index is probed, as before.
    */
   sources?: ReadonlySet<string>;
+  /**
+   * Aborts the lookup: no further index is asked once it fires, and it is
+   * passed to the indexes, which may use it to cancel their own requests.
+   * When omitted, indexes are called exactly as before (`getRootTx(id)`).
+   */
+  signal?: AbortSignal;
 }
 
 /**

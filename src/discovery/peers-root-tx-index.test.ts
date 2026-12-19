@@ -319,6 +319,29 @@ describe('PeersRootTxIndex', () => {
       assert.equal(config?.headers?.['X-AR-IO-Hops'], '1');
     });
 
+    it('passes an abort signal to the peer request, and skips peers once aborted', async () => {
+      const mockAxios = createMockAxiosInstance(() => notFound());
+      mock.method(axios, 'create', () => mockAxios);
+      const index = createIndex({
+        peerUrls: { 'http://peer-a:4000': 1, 'http://peer-b:4000': 2 },
+      });
+
+      const controller = new AbortController();
+      await index.getRootTx(DATA_ITEM_ID, { signal: controller.signal });
+      const config = (
+        mockAxios.get.mock.calls[0].arguments as unknown[]
+      )[1] as any;
+      assert.equal(config.signal, controller.signal);
+
+      controller.abort();
+      await index.getRootTx(DATA_ITEM_ID, { signal: controller.signal });
+      assert.equal(
+        mockAxios.get.mock.calls.length,
+        2,
+        'no request once aborted',
+      );
+    });
+
     it('sends the hop count of the request being served plus one', async () => {
       const mockAxios = createMockAxiosInstance(
         Promise.resolve({ data: okBody() }),

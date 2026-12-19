@@ -8,7 +8,11 @@ import { default as axios, AxiosInstance } from 'axios';
 import winston from 'winston';
 import { LRUCache } from 'lru-cache';
 import { TokenBucket } from 'limiter';
-import { DataItemRootIndex, RootTxLookupResult } from '../types.js';
+import {
+  DataItemRootIndex,
+  GetRootTxOptions,
+  RootTxLookupResult,
+} from '../types.js';
 import { shuffleArray } from '../lib/random.js';
 import { isValidDataId } from '../lib/validation.js';
 import { createAgentPair } from '../lib/http-agent.js';
@@ -133,7 +137,11 @@ export class PeersRootTxIndex implements DataItemRootIndex {
     });
   }
 
-  async getRootTx(id: string): Promise<RootTxLookupResult | undefined> {
+  async getRootTx(
+    id: string,
+    opts?: GetRootTxOptions,
+  ): Promise<RootTxLookupResult | undefined> {
+    const signal = opts?.signal;
     const log = this.log.child({ method: 'getRootTx', id });
 
     // Guard before the ID reaches a URL path segment. No peer could resolve a
@@ -162,6 +170,9 @@ export class PeersRootTxIndex implements DataItemRootIndex {
       }
 
       for (const peerUrl of shuffleArray([...peersInTier])) {
+        if (signal?.aborted === true) {
+          return undefined;
+        }
         // Apply per-peer rate limiting before making a request
         const limiter = this.limiters.get(peerUrl);
         if (!limiter?.tryRemoveTokens(1)) {
@@ -180,6 +191,7 @@ export class PeersRootTxIndex implements DataItemRootIndex {
           // the network declines to: a peer asking us never fans out again.
           const response = await this.axiosInstance.get(url, {
             headers: { [headerNames.hops]: String(currentGqlHops() + 1) },
+            ...(signal !== undefined ? { signal } : {}),
           });
           const result = this.parseOffsets(response.data);
 

@@ -20,7 +20,7 @@ export class CompositeRootTxIndex implements DataItemRootIndex {
   private circuitBreakers: Map<
     string,
     CircuitBreaker<
-      [string],
+      [string, AbortSignal?],
       | {
           rootTxId: string;
           path?: string[];
@@ -77,10 +77,16 @@ export class CompositeRootTxIndex implements DataItemRootIndex {
     this.circuitBreakers = new Map();
     for (const index of indexes) {
       const name = index.constructor.name;
-      const breaker = new CircuitBreaker((id: string) => index.getRootTx(id), {
-        ...circuitBreakerOptions,
-        name,
-      });
+      const breaker = new CircuitBreaker(
+        (id: string, signal?: AbortSignal) =>
+          signal === undefined
+            ? index.getRootTx(id)
+            : index.getRootTx(id, { signal }),
+        {
+          ...circuitBreakerOptions,
+          name,
+        },
+      );
 
       // Register metrics for this circuit breaker
       // Map class names to BreakerSource values
@@ -177,6 +183,8 @@ export class CompositeRootTxIndex implements DataItemRootIndex {
       const sourceName = this.getSourceName(indexName);
       const circuitBreaker = this.circuitBreakers.get(indexName)!;
 
+      opts?.signal?.throwIfAborted();
+
       // Skip indexes the caller excluded: not probed, so neither their circuit
       // breaker nor their per-source metrics see this lookup.
       if (opts?.sources !== undefined && !opts.sources.has(sourceName)) {
@@ -211,7 +219,9 @@ export class CompositeRootTxIndex implements DataItemRootIndex {
 
         // Execute with circuit breaker protection
         probedCount++;
-        result = await circuitBreaker.fire(id);
+        result = await (opts?.signal === undefined
+          ? circuitBreaker.fire(id)
+          : circuitBreaker.fire(id, opts.signal));
       } catch (error: any) {
         const lookupDuration = Date.now() - lookupStartTime;
         metrics.rootTxLookupDurationSummary.observe(
