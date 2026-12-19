@@ -774,8 +774,9 @@ export const PEERS_ROOT_TX_RATE_LIMIT_INTERVAL = env.varOrDefault(
 // this node places an ID (local index, local CDB64, stable L1 check), the
 // route may ask the sources in OFFSETS_REMOTE_LOOKUP_SOURCES (of those in
 // ROOT_TX_LOOKUP_ORDER) for a hint naming the item's root, and answers only
-// with the location it computes itself from that root's own bundle index
-// (read from Arweave chunks). Off by default: the endpoint otherwise never
+// with a location it finds itself in that root's own bundle index (read from
+// Arweave chunks) and authenticates by the item's signature over its full
+// contents. Off by default: the endpoint otherwise never
 // makes a network request. Requests that arrived through another gateway
 // (`X-AR-IO-Hops` >= 1) never trigger it.
 export const OFFSETS_REMOTE_LOOKUP_ENABLED =
@@ -806,6 +807,14 @@ export const OFFSETS_REMOTE_LOOKUP_RATE_PER_MINUTE = env.positiveIntOrDefault(
 export const OFFSETS_REMOTE_LOOKUP_TIMEOUT_MS = env.positiveIntOrDefault(
   'OFFSETS_REMOTE_LOOKUP_TIMEOUT_MS',
   10000,
+);
+
+// Largest data item (header + payload) the remote offsets lookup will
+// authenticate by streaming it from Arweave chunks to verify its signature;
+// a larger item is a 404.
+export const OFFSETS_REMOTE_VERIFY_MAX_BYTES = env.positiveIntOrDefault(
+  'OFFSETS_REMOTE_VERIFY_MAX_BYTES',
+  104857600,
 );
 
 // How long an ID whose remote lookup found nothing (or a mismatch, an error

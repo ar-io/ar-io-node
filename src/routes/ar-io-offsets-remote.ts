@@ -9,6 +9,7 @@ import { TokenBucket } from 'limiter';
 import winston from 'winston';
 
 import { RootTxLookupResult } from '../types.js';
+import { VerifiedLocateResult } from '../data/verified-item-locator.js';
 import {
   IndexedRemoteLocation,
   isCanonicalId,
@@ -67,79 +68,32 @@ export function parseRemoteHint(
   };
 }
 
-/** A location computed from a root's bundle index. */
-export interface IndexLocation {
-  itemOffset: number;
-  dataOffset: number;
-  itemSize: number;
-  dataSize: number;
-  /** `[rootTxId, ...nested bundles]`, as the index walk took it. */
-  path: string[];
-}
-
 /**
- * Locates `id` in `rootTxId` from the root's own bundle index, or `null`
- * when the index does not place it there. Errors (including an abort) throw.
+ * Locates and authenticates `id` in `rootTxId` (see `VerifiedItemLocator`).
+ * Errors, including an abort, throw.
  */
 export type LocateInIndex = (args: {
   id: string;
   rootTxId: string;
-  /** The hint's payload offset, to read only the item containing it. */
+  /** The hint's payload offset, to read only the items containing it. */
   targetDataOffset?: number;
   signal: AbortSignal;
-}) => Promise<IndexLocation | null>;
-
-/**
- * Builds a {@link LocateInIndex} over the bundle index reader
- * (`Ans104OffsetSource.locateDataItemInIndex`), with the data path's header
- * check (`RootParentDataSource.confirmDataItemLocation`, #937) as a second
- * check on the leaf: its ID, from the header's signature, must be `id` and
- * its payload must start where the index says.
- */
-export function createIndexLocator({
-  locateDataItemInIndex,
-  confirmDataItemLocation,
-}: {
-  locateDataItemInIndex: (
-    id: string,
-    rootTxId: string,
-    opts: { targetDataOffset?: number; signal?: AbortSignal },
-  ) => Promise<IndexLocation | null>;
-  confirmDataItemLocation: (location: {
-    id: string;
-    rootTxId: string;
-    itemOffset: number;
-    dataOffset: number;
-    dataSize: number;
-    signal?: AbortSignal;
-    source: string;
-  }) => Promise<boolean>;
-}): LocateInIndex {
-  return async ({ id, rootTxId, targetDataOffset, signal }) => {
-    const located = await locateDataItemInIndex(id, rootTxId, {
-      targetDataOffset,
-      signal,
-    });
-    if (located === null) {
-      return null;
-    }
-    const confirmed = await confirmDataItemLocation({
-      id,
-      rootTxId,
-      itemOffset: located.itemOffset,
-      dataOffset: located.dataOffset,
-      dataSize: located.dataSize,
-      signal,
-      source: 'offsets_remote',
-    });
-    return confirmed ? located : null;
-  };
-}
+}) => Promise<VerifiedLocateResult>;
 
 /** How a remote offsets lookup ended. */
 export type RemoteLocateOutcome =
   | { outcome: 'found'; location: IndexedRemoteLocation }
-  | { outcome: 'no_hint' | 'invalid_hint' | 'not_found' | 'mismatch' };
+  | {
+      outcome:
+        | 'no_hint'
+        | 'invalid_hint'
+        | 'not_found'
+        | 'mismatch'
+        | 'too_large'
+        | 'unverifiable'
+        | 'invalid_index'
+        | 'walk_limit';
+    };
 
 /**
  * Asks a remote source for a hint naming `id`'s root, then computes the
@@ -160,12 +114,13 @@ export async function locateFromRemoteHint({
   log,
 }: {
   id: string;
-  lookupHint: () => Promise<RootTxLookupResult | undefined>;
+  /** Asks the remote sources; given the lookup's deadline signal. */
+  lookupHint: (signal: AbortSignal) => Promise<RootTxLookupResult | undefined>;
   locate: LocateInIndex;
   signal: AbortSignal;
   log?: winston.Logger;
 }): Promise<RemoteLocateOutcome> {
-  const answer = await lookupHint();
+  const answer = await lookupHint(signal);
   signal.throwIfAborted();
   if (answer === undefined) {
     return { outcome: 'no_hint' };
@@ -177,14 +132,15 @@ export async function locateFromRemoteHint({
   const { claimed } = hint;
   const claimsOffsets =
     claimed.rootOffset !== undefined || claimed.rootDataOffset !== undefined;
-  const located = await locate({
+  const result = await locate({
     id,
     rootTxId: hint.rootTxId,
     targetDataOffset: claimed.rootDataOffset,
     signal,
   });
+  const located = result.outcome === 'found' ? result.location : undefined;
   const disagrees =
-    located !== null &&
+    located !== undefined &&
     ((claimed.rootOffset !== undefined &&
       claimed.rootOffset !== located.itemOffset) ||
       (claimed.rootDataOffset !== undefined &&
@@ -192,7 +148,7 @@ export async function locateFromRemoteHint({
       (claimed.size !== undefined && claimed.size !== located.itemSize) ||
       (claimed.dataSize !== undefined &&
         claimed.dataSize !== located.dataSize));
-  if ((located === null && claimsOffsets) || disagrees) {
+  if ((result.outcome === 'not_found' && claimsOffsets) || disagrees) {
     log?.warn(
       'Remote offsets hint disagrees with the root bundle index; not answering',
       {
@@ -200,7 +156,7 @@ export async function locateFromRemoteHint({
         rootTxId: hint.rootTxId,
         claimed,
         located:
-          located === null
+          located === undefined
             ? null
             : {
                 itemOffset: located.itemOffset,
@@ -212,18 +168,18 @@ export async function locateFromRemoteHint({
     );
     return { outcome: 'mismatch' };
   }
-  if (located === null) {
-    return { outcome: 'not_found' };
+  if (result.outcome !== 'found') {
+    return { outcome: result.outcome };
   }
   return {
     outcome: 'found',
     location: {
       rootTxId: hint.rootTxId,
-      path: located.path,
-      rootOffset: located.itemOffset,
-      rootDataOffset: located.dataOffset,
-      size: located.itemSize,
-      dataSize: located.dataSize,
+      path: result.location.path,
+      rootOffset: result.location.itemOffset,
+      rootDataOffset: result.location.dataOffset,
+      size: result.location.itemSize,
+      dataSize: result.location.dataSize,
     },
   };
 }
@@ -237,7 +193,9 @@ export type RemoteOffsetsOutcome =
   | 'negative_cached'
   | 'coalesced'
   | 'saturated'
-  | 'rate_limited';
+  | 'rate_limited'
+  | 'conflict'
+  | 'cache_hit';
 
 /** Outcomes remembered as a miss for the negative-cache TTL. */
 const NEGATIVE_OUTCOMES: ReadonlySet<RemoteOffsetsOutcome> = new Set([
@@ -247,6 +205,10 @@ const NEGATIVE_OUTCOMES: ReadonlySet<RemoteOffsetsOutcome> = new Set([
   'mismatch',
   'error',
   'timeout',
+  'too_large',
+  'unverifiable',
+  'invalid_index',
+  'walk_limit',
 ]);
 
 interface InFlight {
@@ -293,21 +255,23 @@ function untilAborted<T>(
  * - a kill switch (`enabled`); while off, nothing else is set up;
  * - loop prevention: only a request that has passed through no other gateway
  *   (`X-AR-IO-Hops` 0 or absent) may trigger it;
- * - a negative cache: an ID whose lookup ended without an answer (no hint, a
- *   bad hint, not in the index, a mismatch, an error or the deadline) is not
+ * - a positive cache of authenticated locations (10,000 IDs for an hour), so
+ *   repeat requests neither walk nor verify again nor spend tokens;
+ * - a negative cache: an ID whose lookup ended without an answer is not
  *   looked up again for `negativeCacheTtlMs`;
- * - coalescing: concurrent requests for one ID share one lookup;
+ * - coalescing: concurrent requests for one ID share one lookup, unless that
+ *   lookup was abandoned by all its waiters, in which case a new one starts;
  * - a concurrency cap: with `maxConcurrency` lookups in flight, another ID is
  *   a miss at once rather than queued;
  * - a token bucket of its own (`ratePerMinute`), checked before any remote
  *   call, so random-ID traffic cannot drain the limits and breakers the data
  *   path shares; when empty, a miss at once;
- * - one deadline (`timeoutMs`) for the whole lookup, hint and index search;
- *   when every request waiting on a lookup has gone away (client
- *   disconnect), it is aborted. The slot is released however it ends.
+ * - one deadline (`timeoutMs`) for the whole lookup (hint, walk and
+ *   verification); when every request waiting on a lookup has gone away
+ *   (client disconnect), it is aborted. The slot is released however it ends.
  *
- * Rate-limited, saturated and client-aborted lookups are not negative-cached:
- * they reached no answer.
+ * Rate-limited, saturated, conflicting and client-aborted lookups are not
+ * negative-cached: they reached no answer about the ID.
  */
 export class RemoteOffsetsLookup {
   private readonly enabled: boolean;
@@ -319,6 +283,7 @@ export class RemoteOffsetsLookup {
   ) => Promise<RemoteLocateOutcome>;
   private readonly onOutcome?: (outcome: RemoteOffsetsOutcome) => void;
   private readonly negativeCache?: LRUCache<string, true>;
+  private readonly positiveCache?: LRUCache<string, IndexedRemoteLocation>;
   private readonly rateLimiter?: { tryRemoveTokens(count: number): boolean };
   private readonly inFlight = new Map<string, InFlight>();
 
@@ -327,6 +292,8 @@ export class RemoteOffsetsLookup {
     maxConcurrency,
     negativeCacheTtlMs,
     negativeCacheMaxSize = 10_000,
+    positiveCacheTtlMs = 60 * 60 * 1000,
+    positiveCacheMaxSize = 10_000,
     timeoutMs,
     ratePerMinute,
     rateLimiter,
@@ -338,6 +305,8 @@ export class RemoteOffsetsLookup {
     maxConcurrency: number;
     negativeCacheTtlMs: number;
     negativeCacheMaxSize?: number;
+    positiveCacheTtlMs?: number;
+    positiveCacheMaxSize?: number;
     /** Deadline for one whole lookup. */
     timeoutMs: number;
     /** Lookups started per minute (burst: up to 10). */
@@ -347,7 +316,7 @@ export class RemoteOffsetsLookup {
     resolve: (id: string, signal: AbortSignal) => Promise<RemoteLocateOutcome>;
     /** Told the outcome of every request that could use it, e.g. a metric. */
     onOutcome?: (outcome: RemoteOffsetsOutcome) => void;
-    /** Clock for the negative cache, in milliseconds (tests). */
+    /** Clock for the caches, in milliseconds (tests). */
     now?: () => number;
   }) {
     this.enabled = enabled;
@@ -359,10 +328,16 @@ export class RemoteOffsetsLookup {
       // Nothing to set up, and nothing that could fail at startup.
       return;
     }
+    const clock = now !== undefined ? { perf: { now }, ttlResolution: 0 } : {};
     this.negativeCache = new LRUCache<string, true>({
       max: Math.max(1, negativeCacheMaxSize),
       ttl: Math.max(1, negativeCacheTtlMs),
-      ...(now !== undefined ? { perf: { now }, ttlResolution: 0 } : {}),
+      ...clock,
+    });
+    this.positiveCache = new LRUCache<string, IndexedRemoteLocation>({
+      max: Math.max(1, positiveCacheMaxSize),
+      ttl: Math.max(1, positiveCacheTtlMs),
+      ...clock,
     });
     if (rateLimiter !== undefined) {
       this.rateLimiter = rateLimiter;
@@ -384,17 +359,31 @@ export class RemoteOffsetsLookup {
    * The `lookupRemote` dependency for one offsets request, or `undefined`
    * when this request may not trigger a remote lookup (disabled, or `hops`
    * says it came through another gateway). `signal` is the request's own,
-   * aborted when the client goes away.
+   * aborted when the client goes away. `localRootTxId`, when this node's own
+   * data already names the item's root, rejects a location in another root
+   * (`conflict`).
    */
   forRequest(
     id: string,
     hops: number,
     signal?: AbortSignal,
+    localRootTxId?: string,
   ): (() => Promise<IndexedRemoteLocation | undefined>) | undefined {
     if (!this.enabled || hops > 0) {
       return undefined;
     }
-    return () => this.lookup(id, signal);
+    return async () => {
+      const location = await this.lookup(id, signal);
+      if (
+        location !== undefined &&
+        localRootTxId !== undefined &&
+        location.rootTxId !== localRootTxId
+      ) {
+        this.onOutcome?.('conflict');
+        return undefined;
+      }
+      return location;
+    };
   }
 
   /** Looks `id` up through the guards. Never throws. */
@@ -405,16 +394,22 @@ export class RemoteOffsetsLookup {
     if (!this.enabled || signal?.aborted === true) {
       return undefined;
     }
+    const cached = this.positiveCache?.get(id);
+    if (cached !== undefined) {
+      this.onOutcome?.('cache_hit');
+      return cached;
+    }
     if (this.negativeCache?.get(id) !== undefined) {
       this.onOutcome?.('negative_cached');
       return undefined;
     }
     const pending = this.inFlight.get(id);
-    if (pending !== undefined) {
+    // A lookup every waiter abandoned is aborted; never join it.
+    if (pending !== undefined && !pending.controller.signal.aborted) {
       this.onOutcome?.('coalesced');
       return this.wait(pending, signal);
     }
-    if (this.inFlight.size >= this.maxConcurrency) {
+    if (this.inFlightCount >= this.maxConcurrency) {
       this.onOutcome?.('saturated');
       return undefined;
     }
@@ -430,15 +425,21 @@ export class RemoteOffsetsLookup {
       promise: Promise.resolve(undefined),
     };
     entry.promise = this.run(id, controller).finally(() => {
-      this.inFlight.delete(id);
+      if (this.inFlight.get(id) === entry) {
+        this.inFlight.delete(id);
+      }
     });
     this.inFlight.set(id, entry);
     return this.wait(entry, signal);
   }
 
-  /** Lookups in flight, each holding a concurrency slot. */
+  /** Lookups in flight and not abandoned, each holding a concurrency slot. */
   get inFlightCount(): number {
-    return this.inFlight.size;
+    let count = 0;
+    for (const entry of this.inFlight.values()) {
+      if (!entry.controller.signal.aborted) count++;
+    }
+    return count;
   }
 
   /**
@@ -499,7 +500,9 @@ export class RemoteOffsetsLookup {
     } finally {
       clearTimeout(timer);
     }
-    if (NEGATIVE_OUTCOMES.has(outcome)) {
+    if (location !== undefined) {
+      this.positiveCache?.set(id, location);
+    } else if (NEGATIVE_OUTCOMES.has(outcome)) {
       this.negativeCache?.set(id, true);
     }
     this.onOutcome?.(outcome);

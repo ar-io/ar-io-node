@@ -43,10 +43,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 - `GET /ar-io/offsets/:id` can answer an item nothing on the node places
   when a remote root TX source (`OFFSETS_REMOTE_LOOKUP_SOURCES`, default
-  `peers`) names its root: the answer is located from the bundle's own
-  index, read from Arweave chunks, so gateway cores no longer answer 404
-  for items their indexer unbundled minutes ago. A hint whose offsets
-  disagree with the index is a 404. Opt in with
+  `peers`) names its root: the item is found in that bundle's own index,
+  read from Arweave chunks, and answered only once its ANS-104 signature
+  verifies over its full contents (up to `OFFSETS_REMOTE_VERIFY_MAX_BYTES`),
+  so gateway cores no longer answer 404 for items their indexer unbundled
+  minutes ago. A hint whose offsets disagree with the index is a 404, and
+  such 404s are sent `no-store`. Opt in with
   `OFFSETS_REMOTE_LOOKUP_ENABLED=true`; requests that came through another
   gateway (`X-AR-IO-Hops` >= 1, which the `peers` source now sends) never
   trigger it. Lookups have their own rate limit

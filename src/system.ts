@@ -36,10 +36,10 @@ import { SequentialDataSource } from './data/sequential-data-source.js';
 import { TxChunksDataSource } from './data/tx-chunks-data-source.js';
 import { RootParentDataSource } from './data/root-parent-data-source.js';
 import {
-  createIndexLocator,
   locateFromRemoteHint,
   RemoteOffsetsLookup,
 } from './routes/ar-io-offsets-remote.js';
+import { VerifiedItemLocator } from './data/verified-item-locator.js';
 import { Ans104OffsetSource } from './data/ans104-offset-source.js';
 import { TxMetadataResolver } from './data/tx-metadata-resolver.js';
 import { CompositeTxBoundarySource } from './data/composite-tx-boundary-source.js';
@@ -1575,17 +1575,39 @@ const txChunksOffsetAwareSource = new RootParentDataSource({
 /**
  * The remote fallback of `GET /ar-io/offsets/:id` (OFFSETS_REMOTE_LOOKUP_*):
  * asks only the configured remote root TX sources for a hint naming the
- * item's root, then computes the location from that root's own bundle index,
- * read from Arweave chunks (which also proves the root is an L1 transaction
- * holding those bytes), with the data path's header check on the leaf.
- * Nothing is written to data attributes.
+ * item's root, then finds the item in that root's own bundle index and
+ * authenticates it by its signature over the full item, everything read from
+ * Arweave chunks (which also proves the root is an L1 transaction holding
+ * those bytes). The root's data size bounds the walk: from this node's index
+ * for a stable root, else from the chain. Nothing is written to data
+ * attributes.
  */
-const offsetsRemoteLocator = createIndexLocator({
-  locateDataItemInIndex: (id, rootTxId, opts) =>
-    ans104ChunksOffsetSource.locateDataItemInIndex(id, rootTxId, opts),
-  confirmDataItemLocation: (location) =>
-    txChunksOffsetAwareSource.confirmDataItemLocation(location),
+const offsetsRemoteLocator = new VerifiedItemLocator({
+  log,
+  dataSource: baseTxChunksDataSource,
+  parseHeader: (rootTxId, itemOffset, itemSize, signal) =>
+    ans104ChunksOffsetSource.parseDataItemHeader(
+      rootTxId,
+      itemOffset,
+      itemSize,
+      signal,
+    ),
+  verifyMaxBytes: config.OFFSETS_REMOTE_VERIFY_MAX_BYTES,
+  onDecoySkipped: () =>
+    metrics.offsetsRemoteLookupTotal.inc({ outcome: 'decoy_skipped' }),
 });
+
+const offsetsRootDataSize = async (
+  rootTxId: string,
+  signal: AbortSignal,
+): Promise<number> => {
+  const location =
+    await rootArweaveLocationSource.getRootArweaveLocation(rootTxId);
+  if (location !== undefined) {
+    return location.dataSize;
+  }
+  return (await arweaveClient.getTxOffset(rootTxId, signal)).size;
+};
 
 export const offsetsRemoteLookup = new RemoteOffsetsLookup({
   enabled: config.OFFSETS_REMOTE_LOOKUP_ENABLED,
@@ -1599,12 +1621,20 @@ export const offsetsRemoteLookup = new RemoteOffsetsLookup({
       id,
       signal,
       log,
-      lookupHint: () =>
+      lookupHint: (hintSignal) =>
         rootTxIndex.getRootTx(id, {
           sources: config.OFFSETS_REMOTE_LOOKUP_SOURCES,
           accept: (result) => result.rootTxId !== id,
+          signal: hintSignal,
         }),
-      locate: offsetsRemoteLocator,
+      locate: async ({ id: itemId, rootTxId, targetDataOffset, signal: s }) =>
+        offsetsRemoteLocator.locate({
+          id: itemId,
+          rootTxId,
+          rootDataSize: await offsetsRootDataSize(rootTxId, s),
+          targetDataOffset,
+          signal: s,
+        }),
     }),
 });
 

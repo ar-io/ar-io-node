@@ -28,6 +28,7 @@ import {
 import {
   resolveRootTxOffsets,
   sendRootTxOffsets,
+  sendRootTxOffsetsNotFound,
 } from './ar-io-offsets-builder.js';
 import { validateOptimisticTxBatch } from './optimistic-tx-validation.js';
 import { evaluateDataItemQueueAdmission } from './data-item-queue-admission.js';
@@ -295,10 +296,11 @@ arIoRouter.get('/ar-io/info', arIoInfoHandler);
  *
  * With `OFFSETS_REMOTE_LOOKUP_ENABLED`, an ID nothing local places is then
  * looked up in `OFFSETS_REMOTE_LOOKUP_SOURCES` (default `peers`) for a hint
- * naming its root, and answered (source `peer-verified`) only with the
- * offsets, sizes and path this node computes from that root's own bundle
- * index, read from Arweave chunks; a hint whose claims disagree with the
- * index is a 404. That step is skipped for requests carrying `X-AR-IO-Hops`
+ * naming its root, and answered (source `peer-verified`) only with a
+ * location this node finds in that root's own bundle index, read from
+ * Arweave chunks, and authenticates by the item's signature over its full
+ * contents; a hint whose claims disagree with the index is a 404, sent
+ * `no-store` like every 404 the remote step was offered for. That step is skipped for requests carrying `X-AR-IO-Hops`
  * >= 1, is rate limited, negative-cached, coalesced per ID, capped
  * (`OFFSETS_REMOTE_LOOKUP_MAX_CONCURRENCY`) and bounded by one deadline; a
  * rate-limited or saturated request is a 404 at once.
@@ -335,21 +337,23 @@ arIoRouter.get('/ar-io/offsets/:id', async (req: Request, res: Response) => {
   });
 
   try {
+    const attributes = await system.dataAttributesStore.getDataAttributes(id);
+    // Only for a request no other gateway forwarded (hops 0 or absent): a
+    // peer asking us never makes us ask the network. Aborted when the client
+    // goes away, so a lookup nobody waits for any more is abandoned.
+    const lookupRemote = system.offsetsRemoteLookup.forRequest(
+      id,
+      parseGqlHops(req.headers[headerNames.hops.toLowerCase()]),
+      clientGone.signal,
+      attributes?.rootTransactionId,
+    );
     const resolved = await resolveRootTxOffsets({
       id,
-      attributes: await system.dataAttributesStore.getDataAttributes(id),
+      attributes,
       lookupLocalCdb64: () => system.lookupLocalCdb64RootTx(id),
       getRootArweaveLocation: (txId) =>
         system.rootArweaveLocationSource.getRootArweaveLocation(txId),
-      // Only for a request no other gateway forwarded (hops 0 or absent):
-      // a peer asking us never makes us ask the network.
-      // Aborted when the client goes away, so a lookup nobody waits for any
-      // more is abandoned.
-      lookupRemote: system.offsetsRemoteLookup.forRequest(
-        id,
-        parseGqlHops(req.headers[headerNames.hops.toLowerCase()]),
-        clientGone.signal,
-      ),
+      lookupRemote,
     });
 
     if (resolved === undefined) {
@@ -357,12 +361,13 @@ arIoRouter.get('/ar-io/offsets/:id', async (req: Request, res: Response) => {
       // Not an error: this node simply cannot place the ID inside a root
       // transaction. Kept revalidatable — the answer changes once the
       // containing bundle is unbundled and indexed, or a band covering it is
-      // installed.
-      res.setHeader(
-        'Cache-Control',
-        `public, max-age=${config.CACHE_NOT_FOUND_MAX_AGE}, must-revalidate`,
+      // installed — and not stored at all when the remote step was offered,
+      // whose miss can be transient (rate limit, deadline, saturation).
+      sendRootTxOffsetsNotFound(
+        res,
+        config.CACHE_NOT_FOUND_MAX_AGE,
+        lookupRemote !== undefined,
       );
-      res.status(404).send('Offsets not found');
       return;
     }
 

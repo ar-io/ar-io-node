@@ -5,20 +5,21 @@
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
 import { strict as assert } from 'node:assert';
-import { generateKeyPairSync, randomBytes } from 'node:crypto';
+import { createHash, generateKeyPairSync, randomBytes } from 'node:crypto';
 import { Readable } from 'node:stream';
 import { before, describe, it } from 'node:test';
+import express from 'express';
+import request from 'supertest';
 import {
   DataItem,
+  SIG_CONFIG,
   SolanaSigner,
-  bundleAndSignData,
   createData,
 } from '@dha-team/arbundles';
 // @ts-expect-error bs58 v4 has no type declarations
 import bs58 from 'bs58';
 
 import {
-  createIndexLocator,
   locateFromRemoteHint,
   parseRemoteHint,
   RemoteLocateOutcome,
@@ -28,12 +29,13 @@ import {
 import {
   IndexedRemoteLocation,
   resolveRootTxOffsets,
+  sendRootTxOffsets,
+  sendRootTxOffsetsNotFound,
 } from './ar-io-offsets-builder.js';
 import { Ans104OffsetSource } from '../data/ans104-offset-source.js';
-import { RootParentDataSource } from '../data/root-parent-data-source.js';
+import { VerifiedItemLocator } from '../data/verified-item-locator.js';
 import {
   ContiguousData,
-  ContiguousDataAttributesStore,
   ContiguousDataSource,
   Region,
   RootTxLookupResult,
@@ -44,49 +46,152 @@ const log = createTestLogger({ suite: 'ar-io-offsets-remote' });
 
 /** A canonical ID's alias: same 32 bytes, non-zero padding bits. */
 const aliasOf = (id: string) => {
-  const last = id[42];
   const alphabet =
     'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
-  return id.slice(0, 42) + alphabet[alphabet.indexOf(last) + 1];
+  return id.slice(0, 42) + alphabet[alphabet.indexOf(id[42]) + 1];
+};
+
+/** 32-byte little-endian integer, as ANS-104 bundle tables store them. */
+const le32 = (n: number) => {
+  const out = Buffer.alloc(32);
+  let v = n;
+  for (let i = 0; i < 32 && v > 0; i++) {
+    out[i] = v % 256;
+    v = Math.floor(v / 256);
+  }
+  return out;
 };
 
 /**
- * Real ANS-104 bytes, read by the real bundle index reader and header check
- * over an in-memory "chain" that, like chunk retrieval, can only read the L1
- * transaction:
- *
- *   L1 (bundle)
- *   ├─ A        an ordinary item
- *   ├─ B        an item whose payload is a byte-for-byte copy of VICTIM, so a
- *   │           header whose signature hashes to VICTIM's ID sits inside B
- *   └─ NESTED   a data item whose payload is a bundle
- *      ├─ N1
- *      └─ N2
- *
- * VICTIM is in no bundle index here.
+ * Raw ANS-104 bundle bytes from table entries. The table's IDs are whatever
+ * the caller says, as an attacker's would be.
+ */
+const rawBundle = (entries: { id: string; bytes: Buffer }[]) =>
+  Buffer.concat([
+    le32(entries.length),
+    ...entries.flatMap((e) => [
+      le32(e.bytes.length),
+      Buffer.from(e.id, 'base64url'),
+    ]),
+    ...entries.map((e) => e.bytes),
+  ]);
+
+const headerOf = (d: DataItem) =>
+  d.getRaw().subarray(0, d.getRaw().length - d.rawData.length);
+
+/**
+ * Production code over real signed ANS-104 bytes: the real
+ * VerifiedItemLocator, the real header parser (Ans104OffsetSource) and real
+ * signature verification, reading in-memory roots the way chunk retrieval
+ * reads an L1 transaction. Only the hint (the network side) is supplied.
  */
 describe('remote offsets over real bundle bytes', () => {
-  const L1 = randomBytes(32).toString('base64url');
+  let signer: SolanaSigner;
+  const sign = async (data: string | Buffer, bundle = false) => {
+    const item = createData(data, signer, {
+      tags: bundle
+        ? [
+            { name: 'Bundle-Format', value: 'binary' },
+            { name: 'Bundle-Version', value: '2.0.0' },
+          ]
+        : [{ name: 'Content-Type', value: 'text/plain' }],
+    });
+    await item.sign(signer);
+    return item;
+  };
+  const entry = (d: DataItem) => ({ id: d.id, bytes: d.getRaw() });
+
+  const roots = new Map<string, Buffer>();
+  const newRoot = (bytes: Buffer) => {
+    const id = randomBytes(32).toString('base64url');
+    roots.set(id, bytes);
+    return id;
+  };
+  let reads = 0;
+  let readDelayMs = 0;
+  const chain: ContiguousDataSource = {
+    async getData({
+      id,
+      region,
+      signal,
+    }: {
+      id: string;
+      region?: Region;
+      signal?: AbortSignal;
+    }): Promise<ContiguousData> {
+      signal?.throwIfAborted();
+      reads++;
+      if (readDelayMs > 0) {
+        await new Promise<void>((resolve, reject) => {
+          const timer = setTimeout(resolve, readDelayMs);
+          signal?.addEventListener('abort', () => {
+            clearTimeout(timer);
+            reject(signal.reason);
+          });
+        });
+      }
+      const bytes = roots.get(id);
+      if (bytes === undefined) {
+        throw new Error(`Request failed with status code 404 (${id})`);
+      }
+      const start = region?.offset ?? 0;
+      const end =
+        region?.size !== undefined ? start + region.size : bytes.length;
+      if (end > bytes.length) {
+        throw new Error('Read past the end of the root');
+      }
+      const slice = bytes.subarray(start, end);
+      return {
+        stream: Readable.from([slice]),
+        size: slice.length,
+        verified: true,
+        trusted: true,
+        cached: false,
+      };
+    },
+  };
+  const ans104 = new Ans104OffsetSource({ log, dataSource: chain });
+  let decoys = 0;
+  const locatorWith = (verifyMaxBytes = 104857600) =>
+    new VerifiedItemLocator({
+      log,
+      dataSource: chain,
+      parseHeader: (root, offset, size, signal) =>
+        ans104.parseDataItemHeader(root, offset, size, signal),
+      verifyMaxBytes,
+      onDecoySkipped: () => {
+        decoys++;
+      },
+    });
+  const locate = (
+    id: string,
+    hint: RootTxLookupResult | undefined,
+    {
+      verifyMaxBytes,
+      rootDataSize,
+    }: { verifyMaxBytes?: number; rootDataSize?: number } = {},
+  ) => {
+    const locator = locatorWith(verifyMaxBytes);
+    return locateFromRemoteHint({
+      id,
+      lookupHint: async () => hint,
+      locate: (args) =>
+        locator.locate({
+          ...args,
+          rootDataSize: rootDataSize ?? roots.get(args.rootTxId)?.length ?? 0,
+        }),
+      signal: new AbortController().signal,
+      log,
+    });
+  };
+
   let a: DataItem;
   let b: DataItem;
   let victim: DataItem;
   let nested: DataItem;
   let n1: DataItem;
-  let l1Bytes: Buffer;
-  /** Where each item really is, computed from the raw bytes. */
-  let truth: Record<
-    'a' | 'n1',
-    {
-      itemOffset: number;
-      dataOffset: number;
-      itemSize: number;
-      dataSize: number;
-    }
-  >;
-  /** Where VICTIM's copy sits inside B's payload. */
-  let forged: { itemOffset: number; dataOffset: number };
-
-  const headerSize = (d: DataItem) => d.getRaw().length - d.rawData.length;
+  let honest: string;
+  const at: Record<string, { itemOffset: number; dataOffset: number }> = {};
 
   before(async () => {
     const { privateKey, publicKey } = generateKeyPairSync('ed25519');
@@ -94,240 +199,233 @@ describe('remote offsets over real bundle bytes', () => {
       .export({ format: 'der', type: 'pkcs8' })
       .subarray(-32);
     const pub = publicKey.export({ format: 'der', type: 'spki' }).subarray(-32);
-    const signer = new SolanaSigner(bs58.encode(Buffer.concat([seed, pub])));
+    signer = new SolanaSigner(bs58.encode(Buffer.concat([seed, pub])));
 
-    victim = createData('the victim item', signer);
-    await victim.sign(signer);
-    a = createData('item a', signer, {
-      tags: [{ name: 'Content-Type', value: 'text/plain' }],
-    });
-    b = createData(victim.getRaw(), signer);
-    n1 = createData('nested one', signer);
-    const n2 = createData('nested two', signer);
-    const inner = await bundleAndSignData([n1, n2], signer);
-    nested = createData(inner.getRaw(), signer, {
-      tags: [
-        { name: 'Bundle-Format', value: 'binary' },
-        { name: 'Bundle-Version', value: '2.0.0' },
-      ],
-    });
-    const outer = await bundleAndSignData([a, b, nested], signer);
-    l1Bytes = outer.getRaw();
+    victim = await sign('the victim item');
+    a = await sign('item a');
+    // B carries a byte copy of VICTIM in its payload.
+    b = await sign(victim.getRaw());
+    n1 = await sign('nested one');
+    const n2 = await sign('nested two');
+    nested = await sign(rawBundle([entry(n1), entry(n2)]), true);
+    const bytes = rawBundle([entry(a), entry(b), entry(nested)]);
+    honest = newRoot(bytes);
 
     const first = 32 + 64 * 3;
-    const aStart = first;
-    const bStart = aStart + a.getRaw().length;
-    const nestedStart = bStart + b.getRaw().length;
-    const nestedData = nestedStart + headerSize(nested);
-    const n1Start = nestedData + 32 + 64 * 2;
-    truth = {
-      a: {
-        itemOffset: aStart,
-        dataOffset: aStart + headerSize(a),
-        itemSize: a.getRaw().length,
-        dataSize: a.rawData.length,
-      },
-      n1: {
-        itemOffset: n1Start,
-        dataOffset: n1Start + headerSize(n1),
-        itemSize: n1.getRaw().length,
-        dataSize: n1.rawData.length,
-      },
+    const place = (name: string, d: DataItem, itemOffset: number) => {
+      at[name] = {
+        itemOffset,
+        dataOffset: itemOffset + headerOf(d).length,
+      };
     };
-    forged = {
-      itemOffset: bStart + headerSize(b),
-      dataOffset: bStart + headerSize(b) + headerSize(victim),
-    };
-    // Sanity: the fixture has the bytes where the truth says.
+    place('a', a, first);
+    place('b', b, first + a.getRaw().length);
+    place('nested', nested, at.b.itemOffset + b.getRaw().length);
+    place('n1', n1, at.nested.dataOffset + 32 + 64 * 2);
+    place('forged', victim, at.b.dataOffset);
     assert.deepEqual(
-      l1Bytes.subarray(
-        truth.n1.dataOffset,
-        truth.n1.dataOffset + truth.n1.dataSize,
-      ),
+      bytes.subarray(at.n1.dataOffset, at.n1.dataOffset + n1.rawData.length),
       Buffer.from('nested one'),
     );
   });
 
-  const chain: ContiguousDataSource = {
-    async getData({
-      id,
-      region,
-    }: {
-      id: string;
-      region?: Region;
-    }): Promise<ContiguousData> {
-      if (id !== L1) {
-        throw new Error(`Request failed with status code 404 (${id})`);
-      }
-      const start = region?.offset ?? 0;
-      const bytes = l1Bytes.subarray(
-        start,
-        region?.size !== undefined ? start + region.size : undefined,
-      );
-      return {
-        stream: Readable.from([bytes]),
-        size: bytes.length,
-        verified: true,
-        trusted: true,
-        cached: false,
-      };
+  const found = (
+    root: string,
+    d: DataItem,
+    where: { itemOffset: number; dataOffset: number },
+    path: string[],
+  ) => ({
+    outcome: 'found',
+    location: {
+      rootTxId: root,
+      path,
+      rootOffset: where.itemOffset,
+      rootDataOffset: where.dataOffset,
+      size: d.getRaw().length,
+      dataSize: d.rawData.length,
     },
-  };
-
-  const writes: unknown[] = [];
-  const store = {
-    async getDataAttributes() {
-      return undefined;
-    },
-    async setDataAttributes(id: string, attributes: unknown) {
-      writes.push([id, attributes]);
-    },
-  } as unknown as ContiguousDataAttributesStore;
-
-  const locator = () => {
-    const ans104 = new Ans104OffsetSource({ log, dataSource: chain });
-    const rootParent = new RootParentDataSource({
-      log,
-      dataSource: chain,
-      dataAttributesStore: store,
-      dataItemRootTxIndex: { getRootTx: async () => undefined },
-      ans104OffsetSource: ans104,
-    });
-    return createIndexLocator({
-      locateDataItemInIndex: (id, root, opts) =>
-        ans104.locateDataItemInIndex(id, root, opts),
-      confirmDataItemLocation: (location) =>
-        rootParent.confirmDataItemLocation(location),
-    });
-  };
-
-  const locate = (id: string, hint: RootTxLookupResult | undefined) =>
-    locateFromRemoteHint({
-      id,
-      lookupHint: async () => hint,
-      locate: locator(),
-      signal: new AbortController().signal,
-      log,
-    });
-
-  it('answers a correct hint with the offsets and sizes the index gives', async () => {
-    const result = await locate(a.id, {
-      rootTxId: L1,
-      rootOffset: truth.a.itemOffset,
-      rootDataOffset: truth.a.dataOffset,
-      size: truth.a.itemSize,
-      dataSize: truth.a.dataSize,
-      contentType: 'text/html',
-    });
-    assert.deepEqual(result, {
-      outcome: 'found',
-      location: {
-        rootTxId: L1,
-        path: [L1],
-        rootOffset: truth.a.itemOffset,
-        rootDataOffset: truth.a.dataOffset,
-        size: truth.a.itemSize,
-        dataSize: truth.a.dataSize,
-      },
-    });
   });
 
-  it('searches the index by ID for a root-only hint', async () => {
-    const result = await locate(a.id, { rootTxId: L1 });
-    assert.equal(result.outcome, 'found');
-    assert.equal((result as any).location.rootDataOffset, truth.a.dataOffset);
-  });
-
-  it('ATTACK: a forged header inside another item is never answered', async () => {
-    // The old check would have passed: the header at the claimed offset
-    // really does hash to the victim's ID, with its payload where claimed.
-    const ans104 = new Ans104OffsetSource({ log, dataSource: chain });
-    const header = await ans104.parseDataItemHeader(
-      L1,
-      forged.itemOffset,
-      victim.getRaw().length,
+  it('answers a correct hint with the authenticated location', async () => {
+    assert.deepEqual(
+      await locate(a.id, {
+        rootTxId: honest,
+        rootOffset: at.a.itemOffset,
+        rootDataOffset: at.a.dataOffset,
+        size: a.getRaw().length,
+        dataSize: a.rawData.length,
+        contentType: 'text/html',
+      }),
+      found(honest, a, at.a, [honest]),
     );
-    assert.equal(header.id, victim.id);
-    assert.equal(forged.itemOffset + header.headerSize, forged.dataOffset);
-
-    // With offsets: the index puts that offset inside B, which is not VICTIM.
-    const withOffsets = await locate(victim.id, {
-      rootTxId: L1,
-      rootOffset: forged.itemOffset,
-      rootDataOffset: forged.dataOffset,
-      size: victim.getRaw().length,
-    });
-    assert.deepEqual(withOffsets, { outcome: 'mismatch' });
-
-    // Root only: VICTIM is in no index table under L1.
-    assert.deepEqual(await locate(victim.id, { rootTxId: L1 }), {
-      outcome: 'not_found',
-    });
+    assert.deepEqual(
+      await locate(a.id, { rootTxId: honest }),
+      found(honest, a, at.a, [honest]),
+    );
   });
 
-  it('is a miss when the hinted root does not contain the ID', async () => {
-    const other = randomBytes(32).toString('base64url');
-    assert.deepEqual(await locate(other, { rootTxId: L1 }), {
-      outcome: 'not_found',
-    });
-  });
-
-  it('flags a hint whose offsets disagree with the index', async () => {
-    const offByOne = await locate(a.id, {
-      rootTxId: L1,
-      rootOffset: truth.a.itemOffset + 1,
-      rootDataOffset: truth.a.dataOffset,
-    });
-    assert.deepEqual(offByOne, { outcome: 'mismatch' });
-
-    const wrongSize = await locate(a.id, {
-      rootTxId: L1,
-      rootOffset: truth.a.itemOffset,
-      rootDataOffset: truth.a.dataOffset,
-      size: truth.a.itemSize + 5,
-    });
-    assert.deepEqual(wrongSize, { outcome: 'mismatch' });
-
-    // A payload offset that falls in another item.
-    const elsewhere = await locate(a.id, {
-      rootTxId: L1,
-      rootOffset: truth.n1.itemOffset,
-      rootDataOffset: truth.n1.dataOffset,
-    });
-    assert.deepEqual(elsewhere, { outcome: 'mismatch' });
-  });
-
-  it('answers a nested item with the path the index walk took', async () => {
-    const expected = {
-      outcome: 'found',
-      location: {
-        rootTxId: L1,
-        path: [L1, nested.id],
-        rootOffset: truth.n1.itemOffset,
-        rootDataOffset: truth.n1.dataOffset,
-        size: truth.n1.itemSize,
-        dataSize: truth.n1.dataSize,
-      },
-    };
-    // A hint with offsets and a made-up path: the path is ignored.
+  it("answers a nested item with the path the walk took, never the hint's", async () => {
+    const expected = found(honest, n1, at.n1, [honest, nested.id]);
     assert.deepEqual(
       await locate(n1.id, {
-        rootTxId: L1,
-        path: [L1, a.id],
-        rootOffset: truth.n1.itemOffset,
-        rootDataOffset: truth.n1.dataOffset,
+        rootTxId: honest,
+        path: [honest, a.id],
+        rootOffset: at.n1.itemOffset,
+        rootDataOffset: at.n1.dataOffset,
       }),
       expected,
     );
-    // A root-only hint: searched by ID, descending into NESTED.
-    assert.deepEqual(await locate(n1.id, { rootTxId: L1 }), expected);
+    assert.deepEqual(await locate(n1.id, { rootTxId: honest }), expected);
+  });
+
+  it("answers a nested bundle's own ID with an offsets hint as the bundle item itself", async () => {
+    assert.deepEqual(
+      await locate(nested.id, {
+        rootTxId: honest,
+        rootOffset: at.nested.itemOffset,
+        rootDataOffset: at.nested.dataOffset,
+      }),
+      found(honest, nested, at.nested, [honest]),
+    );
+  });
+
+  it('flags a hint whose offsets or sizes disagree with the index', async () => {
+    for (const hint of [
+      { rootOffset: at.a.itemOffset + 1, rootDataOffset: at.a.dataOffset },
+      {
+        rootOffset: at.a.itemOffset,
+        rootDataOffset: at.a.dataOffset,
+        size: a.getRaw().length + 5,
+      },
+      { rootOffset: at.n1.itemOffset, rootDataOffset: at.n1.dataOffset },
+    ]) {
+      assert.deepEqual(await locate(a.id, { rootTxId: honest, ...hint }), {
+        outcome: 'mismatch',
+      });
+    }
+  });
+
+  it("never answers a forged header inside another item's payload", async () => {
+    assert.deepEqual(
+      await locate(victim.id, {
+        rootTxId: honest,
+        rootOffset: at.forged.itemOffset,
+        rootDataOffset: at.forged.dataOffset,
+      }),
+      { outcome: 'mismatch' },
+    );
+    assert.deepEqual(await locate(victim.id, { rootTxId: honest }), {
+      outcome: 'not_found',
+    });
+  });
+
+  it('PoC 1: a table listing the victim with its copied header and another payload is a 404', async () => {
+    const forgedItem = Buffer.concat([
+      headerOf(victim),
+      Buffer.from('a different, longer payload than the victim signed'),
+    ]);
+    const attacker = newRoot(
+      rawBundle([entry(a), { id: victim.id, bytes: forgedItem }]),
+    );
+    const before = decoys;
+    assert.deepEqual(await locate(victim.id, { rootTxId: attacker }), {
+      outcome: 'not_found',
+    });
+    assert.equal(decoys - before, 1, 'the forged entry was a skipped decoy');
+  });
+
+  it('PoC 2: an honest root answers the real location past an earlier nested decoy', async () => {
+    const forgedItem = Buffer.concat([headerOf(victim), Buffer.from('decoy')]);
+    const decoyBundle = await sign(
+      rawBundle([{ id: victim.id, bytes: forgedItem }]),
+      true,
+    );
+    const bytes = rawBundle([entry(decoyBundle), entry(victim)]);
+    const root = newRoot(bytes);
+    const itemOffset = 32 + 64 * 2 + decoyBundle.getRaw().length;
+    const before = decoys;
+    assert.deepEqual(
+      await locate(victim.id, { rootTxId: root }),
+      found(
+        root,
+        victim,
+        { itemOffset, dataOffset: itemOffset + headerOf(victim).length },
+        [root],
+      ),
+    );
+    assert.equal(decoys - before, 1);
+  });
+
+  it('walks two nested bundles listed under the same table ID (visited is by offset)', async () => {
+    const forgedItem = Buffer.concat([headerOf(victim), Buffer.from('decoy')]);
+    const decoyBundle = await sign(
+      rawBundle([{ id: victim.id, bytes: forgedItem }]),
+      true,
+    );
+    const realBundle = await sign(rawBundle([entry(victim)]), true);
+    // Both nested bundles are listed under the real bundle's ID.
+    const bytes = rawBundle([
+      { id: realBundle.id, bytes: decoyBundle.getRaw() },
+      entry(realBundle),
+    ]);
+    const root = newRoot(bytes);
+    const realStart = 32 + 64 * 2 + decoyBundle.getRaw().length;
+    const itemOffset = realStart + headerOf(realBundle).length + 32 + 64;
+    assert.deepEqual(
+      await locate(victim.id, { rootTxId: root }),
+      found(
+        root,
+        victim,
+        { itemOffset, dataOffset: itemOffset + headerOf(victim).length },
+        [root, realBundle.id],
+      ),
+    );
+  });
+
+  it('is a 404 when the table overruns its bundle or the root', async () => {
+    const inflated = rawBundle([entry(a)]);
+    le32(a.getRaw().length + 1000).copy(inflated, 32);
+    assert.deepEqual(await locate(a.id, { rootTxId: newRoot(inflated) }), {
+      outcome: 'invalid_index',
+    });
+    // The root's data size (from the chain) is smaller than the table says.
+    assert.deepEqual(
+      await locate(a.id, { rootTxId: honest }, { rootDataSize: 500 }),
+      { outcome: 'invalid_index' },
+    );
+  });
+
+  it('is a 404 for an item larger than the verification cap', async () => {
+    assert.deepEqual(
+      await locate(a.id, { rootTxId: honest }, { verifyMaxBytes: 10 }),
+      { outcome: 'too_large' },
+    );
+  });
+
+  it('is a 404 for a signature type with no verifier', async () => {
+    const type = 101;
+    const { sigLength, pubLength } = (SIG_CONFIG as any)[type];
+    const signature = randomBytes(sigLength);
+    const item = Buffer.concat([
+      Buffer.from([type & 0xff, type >> 8]),
+      signature,
+      randomBytes(pubLength),
+      Buffer.from([0, 0]),
+      Buffer.alloc(16),
+      Buffer.from('payload'),
+    ]);
+    const id = createHash('sha256').update(signature).digest('base64url');
+    const root = newRoot(rawBundle([{ id, bytes: item }]));
+    assert.deepEqual(await locate(id, { rootTxId: root }), {
+      outcome: 'unverifiable',
+    });
   });
 
   it('rejects non-canonical IDs and the item as its own root', async () => {
-    assert.deepEqual(await locate(a.id, { rootTxId: aliasOf(L1) }), {
+    assert.deepEqual(await locate(a.id, { rootTxId: aliasOf(honest) }), {
       outcome: 'invalid_hint',
     });
-    assert.deepEqual(await locate(aliasOf(a.id), { rootTxId: L1 }), {
+    assert.deepEqual(await locate(aliasOf(a.id), { rootTxId: honest }), {
       outcome: 'invalid_hint',
     });
     assert.deepEqual(await locate(a.id, { rootTxId: a.id }), {
@@ -338,41 +436,89 @@ describe('remote offsets over real bundle bytes', () => {
 
   it('throws when the hinted root cannot be read', async () => {
     await assert.rejects(() =>
-      locate(a.id, { rootTxId: randomBytes(32).toString('base64url') }),
+      locate(
+        a.id,
+        { rootTxId: randomBytes(32).toString('base64url') },
+        { rootDataSize: 1000 },
+      ),
     );
   });
 
-  it('writes nothing to data attributes; a second request takes the same path', async () => {
+  it('a real walk aborted by the deadline releases the slot and stops reading', async () => {
+    const items = await Promise.all(
+      Array.from({ length: 30 }, (_, i) => sign(`filler ${i}`)),
+    );
+    const root = newRoot(rawBundle(items.map(entry)));
+    const locator = locatorWith();
+    const outcomes: RemoteOffsetsOutcome[] = [];
+    const lookup = new RemoteOffsetsLookup({
+      enabled: true,
+      maxConcurrency: 1,
+      negativeCacheTtlMs: 30_000,
+      timeoutMs: 80,
+      ratePerMinute: 120,
+      onOutcome: (o) => outcomes.push(o),
+      resolve: (id, signal) =>
+        locateFromRemoteHint({
+          id,
+          signal,
+          lookupHint: async () => ({ rootTxId: root }),
+          locate: (args) =>
+            locator.locate({ ...args, rootDataSize: roots.get(root)!.length }),
+        }),
+    });
+    readDelayMs = 20;
+    try {
+      const readsBefore = reads;
+      const missing = randomBytes(32).toString('base64url');
+      assert.equal(await lookup.lookup(missing), undefined);
+      assert.deepEqual(outcomes, ['timeout']);
+      assert.equal(lookup.inFlightCount, 0);
+      const readsAtDeadline = reads;
+      await new Promise((r) => setTimeout(r, 200));
+      assert.equal(reads, readsAtDeadline, 'no chunk reads after the deadline');
+      assert.ok(readsAtDeadline - readsBefore < 30, 'the walk was cut short');
+    } finally {
+      readDelayMs = 0;
+    }
+  });
+
+  it('a positive cache hit spends no token and does no work', async () => {
     let resolves = 0;
+    let tokens = 1;
+    const locator = locatorWith();
     const lookup = new RemoteOffsetsLookup({
       enabled: true,
       maxConcurrency: 8,
       negativeCacheTtlMs: 30_000,
       timeoutMs: 10_000,
       ratePerMinute: 120,
+      rateLimiter: {
+        tryRemoveTokens: () => tokens-- > 0,
+      },
       resolve: (id, signal) => {
         resolves++;
         return locateFromRemoteHint({
           id,
           signal,
-          lookupHint: async () => ({ rootTxId: L1 }),
-          locate: locator(),
+          lookupHint: async () => ({ rootTxId: honest }),
+          locate: (args) =>
+            locator.locate({
+              ...args,
+              rootDataSize: roots.get(honest)!.length,
+            }),
         });
       },
     });
-    for (let i = 0; i < 2; i++) {
-      const result = await resolveRootTxOffsets({
-        id: a.id,
-        attributes: await store.getDataAttributes(a.id),
-        lookupLocalCdb64: async () => undefined,
-        getRootArweaveLocation: async () => undefined,
-        lookupRemote: lookup.forRequest(a.id, 0),
-      });
-      assert.equal(result?.source, 'peer-verified');
-      assert.equal(result?.offsets.dataSize, truth.a.dataSize);
-    }
-    assert.equal(resolves, 2);
-    assert.deepEqual(writes, []);
+    const readsBefore = reads;
+    const first = await lookup.lookup(a.id);
+    const readsAfterFirst = reads;
+    const second = await lookup.lookup(a.id);
+    assert.deepEqual(second, first);
+    assert.equal(first?.rootDataOffset, at.a.dataOffset);
+    assert.equal(resolves, 1);
+    assert.ok(readsAfterFirst > readsBefore);
+    assert.equal(reads, readsAfterFirst);
   });
 });
 
@@ -693,6 +839,87 @@ describe('RemoteOffsetsLookup', () => {
   });
 });
 
+describe('RemoteOffsetsLookup races and conflicts', () => {
+  it('a request arriving after the last waiter left starts a fresh lookup', async () => {
+    const calls: number[] = [];
+    const lookup = new RemoteOffsetsLookup({
+      enabled: true,
+      maxConcurrency: 8,
+      negativeCacheTtlMs: 30_000,
+      timeoutMs: 10_000,
+      ratePerMinute: 120,
+      resolve: (_id, signal) => {
+        calls.push(1);
+        if (calls.length === 1) {
+          return new Promise((_resolve, reject) =>
+            signal.addEventListener('abort', () => reject(signal.reason)),
+          );
+        }
+        return Promise.resolve(FOUND);
+      },
+    });
+    const client = new AbortController();
+    const first = lookup.lookup(ITEM_ID, client.signal);
+    client.abort();
+    assert.equal(await first, undefined);
+    // Whether or not the abandoned lookup has settled yet, a new request
+    // must not join it.
+    assert.deepEqual(await lookup.lookup(ITEM_ID), LOCATION);
+    assert.equal(calls.length, 2);
+  });
+
+  it('rejects a location in another root than the local one', async () => {
+    const outcomes: RemoteOffsetsOutcome[] = [];
+    const lookup = new RemoteOffsetsLookup({
+      enabled: true,
+      maxConcurrency: 8,
+      negativeCacheTtlMs: 30_000,
+      timeoutMs: 10_000,
+      ratePerMinute: 120,
+      onOutcome: (o) => outcomes.push(o),
+      resolve: async () => FOUND,
+    });
+    const conflicting = lookup.forRequest(ITEM_ID, 0, undefined, OTHER_ID);
+    assert.equal(await conflicting?.(), undefined);
+    assert.ok(outcomes.includes('conflict'));
+    const agreeing = lookup.forRequest(ITEM_ID, 0, undefined, ROOT_TX_ID);
+    assert.deepEqual(await agreeing?.(), LOCATION);
+  });
+});
+
+describe('offsets response caching', () => {
+  const app = express();
+  app.get('/offered', (_req, res) => sendRootTxOffsetsNotFound(res, 30, true));
+  app.get('/local', (_req, res) => sendRootTxOffsetsNotFound(res, 30, false));
+  app.get('/found', (_req, res) =>
+    sendRootTxOffsets(res, { rootTxId: ROOT_TX_ID }, 60),
+  );
+
+  it('does not store a 404 the remote step was offered for', async () => {
+    const res = await request(app).get('/offered');
+    assert.equal(res.status, 404);
+    assert.equal(res.headers['cache-control'], 'no-store');
+    assert.match(res.headers['vary'], /X-AR-IO-Hops/i);
+  });
+
+  it('keeps the revalidatable 404 otherwise', async () => {
+    const res = await request(app).get('/local');
+    assert.equal(res.status, 404);
+    assert.equal(
+      res.headers['cache-control'],
+      'public, max-age=30, must-revalidate',
+    );
+    assert.match(res.headers['vary'], /X-AR-IO-Hops/i);
+  });
+
+  it("leaves a 200's caching as it was", async () => {
+    const res = await request(app).get('/found');
+    assert.equal(res.status, 200);
+    assert.equal(res.headers['cache-control'], 'public, max-age=60');
+    assert.match(res.headers['vary'], /X-AR-IO-Hops/i);
+  });
+});
+
 describe('remote offsets configuration', () => {
   const load = async (env: Record<string, string>) => {
     const saved: Record<string, string | undefined> = {};
@@ -718,6 +945,7 @@ describe('remote offsets configuration', () => {
     assert.equal(config.OFFSETS_REMOTE_LOOKUP_RATE_PER_MINUTE, 120);
     assert.equal(config.OFFSETS_REMOTE_LOOKUP_TIMEOUT_MS, 10000);
     assert.equal(config.OFFSETS_REMOTE_NEGATIVE_CACHE_TTL_MS, 30000);
+    assert.equal(config.OFFSETS_REMOTE_VERIFY_MAX_BYTES, 104857600);
   });
 
   for (const [name, value] of [
@@ -725,6 +953,7 @@ describe('remote offsets configuration', () => {
     ['OFFSETS_REMOTE_LOOKUP_RATE_PER_MINUTE', 'lots'],
     ['OFFSETS_REMOTE_LOOKUP_TIMEOUT_MS', '-5'],
     ['OFFSETS_REMOTE_NEGATIVE_CACHE_TTL_MS', '1.5'],
+    ['OFFSETS_REMOTE_VERIFY_MAX_BYTES', '0'],
   ]) {
     it(`fails startup on ${name}=${value}`, async () => {
       await assert.rejects(

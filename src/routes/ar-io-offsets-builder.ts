@@ -96,8 +96,9 @@ export function buildRootTxOffsets(
 
 /**
  * Which lookup answered an offsets request. `peer-verified` is a location this
- * node computed from the bundle index of a root that a remote root TX source
- * (by default a peer's `/ar-io/offsets`) named.
+ * node found in the bundle index of a root that a remote root TX source (by
+ * default a peer's `/ar-io/offsets`) named, and authenticated by the item's
+ * signature over its full contents.
  */
 export type RootTxOffsetsSource = 'db' | 'cdb64' | 'l1' | 'peer-verified';
 
@@ -146,9 +147,10 @@ export async function resolveRootTxOffsets({
   /**
    * Asked only when nothing local places the ID (the local index, local
    * CDB64 indexes and, given `getRootArweaveLocation`, the stable L1 check
-   * all miss). It must return only a location computed from the root
-   * bundle's own index (see `locateFromRemoteHint`); a remote source's
-   * answer is at most a hint naming the root. The location is checked again
+   * all miss). It must return only a location found in the root bundle's
+   * own index and authenticated by the item's signature (see
+   * `locateFromRemoteHint`, `VerifiedItemLocator`); a remote source's answer
+   * is at most a hint naming the root. The location is checked again
    * ({@link isIndexedRemoteLocation}) and answered with source
    * `peer-verified`. A lookup that throws is a miss. When omitted, nothing
    * but this node's own data is asked.
@@ -283,6 +285,10 @@ async function resolveRemoteRootTxOffsets({
   };
   const location = await getRootArweaveLocation?.(located.rootTxId);
   if (location !== undefined) {
+    // Never vouch for absolute offsets past the end of the root.
+    if (located.rootOffset + located.size > location.dataSize) {
+      return undefined;
+    }
     offsets.rootArweaveStartOffset = location.startOffset;
     offsets.rootArweaveDataSize = location.dataSize;
     offsets.itemArweaveStartOffset = location.startOffset + located.rootOffset;
@@ -430,6 +436,8 @@ export function sendRootTxOffsets(
   maxAgeSeconds: number,
 ): void {
   const body = JSON.stringify(offsets);
+  // The answer can depend on the hop count (only hops 0 may ask the network).
+  res.vary(headerNames.hops);
   // A band can be replaced or withdrawn, so the TTL stays short.
   res.setHeader('Cache-Control', `public, max-age=${maxAgeSeconds}`);
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
@@ -441,4 +449,26 @@ export function sendRootTxOffsets(
     ),
   );
   res.status(200).send(body);
+}
+
+/**
+ * Sends the offsets route's 404. A 404 the remote step could have turned
+ * into an answer (it was offered to the request: rate limited, saturated,
+ * timed out, aborted, or simply not found remotely yet) is `no-store`, so no
+ * cache keeps serving it; otherwise it is cached for `maxAgeSeconds` with
+ * `must-revalidate`, as before. Either way it varies on `X-AR-IO-Hops`.
+ */
+export function sendRootTxOffsetsNotFound(
+  res: Response,
+  maxAgeSeconds: number,
+  remoteOffered: boolean,
+): void {
+  res.vary(headerNames.hops);
+  res.setHeader(
+    'Cache-Control',
+    remoteOffered
+      ? 'no-store'
+      : `public, max-age=${maxAgeSeconds}, must-revalidate`,
+  );
+  res.status(404).send('Offsets not found');
 }
