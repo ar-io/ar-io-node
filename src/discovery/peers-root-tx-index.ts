@@ -12,6 +12,8 @@ import { DataItemRootIndex, RootTxLookupResult } from '../types.js';
 import { shuffleArray } from '../lib/random.js';
 import { isValidDataId } from '../lib/validation.js';
 import { createAgentPair } from '../lib/http-agent.js';
+import { currentGqlHops } from '../lib/gql-hops.js';
+import { headerNames } from '../constants.js';
 import * as config from '../config.js';
 import * as metrics from '../metrics.js';
 
@@ -173,7 +175,12 @@ export class PeersRootTxIndex implements DataItemRootIndex {
         const url = `${peerUrl}/ar-io/offsets/${id}`;
 
         try {
-          const response = await this.axiosInstance.get(url);
+          // Tell the peer it is one hop further than the request being
+          // served (at least 1), so a peer whose offsets route can itself ask
+          // the network declines to: a peer asking us never fans out again.
+          const response = await this.axiosInstance.get(url, {
+            headers: { [headerNames.hops]: String(currentGqlHops() + 1) },
+          });
           const result = this.parseOffsets(response.data);
 
           if (result === undefined) {

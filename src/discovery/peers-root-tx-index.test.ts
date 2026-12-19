@@ -10,6 +10,7 @@ import { LRUCache } from 'lru-cache';
 import axios from 'axios';
 import { CachedPeerOffsets, PeersRootTxIndex } from './peers-root-tx-index.js';
 import { createTestLogger } from '../../test/test-logger.js';
+import { runWithGqlHops } from '../lib/gql-hops.js';
 
 const log = createTestLogger({ suite: 'PeersRootTxIndex' });
 
@@ -302,6 +303,34 @@ describe('PeersRootTxIndex', () => {
 
       assert.equal(await index.getRootTx(DATA_ITEM_ID), undefined);
       assert.equal(mockAxios.get.mock.calls.length, 2);
+    });
+
+    it('sends X-AR-IO-Hops 1 outside any forwarded request', async () => {
+      const mockAxios = createMockAxiosInstance(
+        Promise.resolve({ data: okBody() }),
+      );
+      mock.method(axios, 'create', () => mockAxios);
+
+      await createIndex().getRootTx(DATA_ITEM_ID);
+
+      const config = (
+        mockAxios.get.mock.calls[0].arguments as unknown[]
+      )[1] as any;
+      assert.equal(config?.headers?.['X-AR-IO-Hops'], '1');
+    });
+
+    it('sends the hop count of the request being served plus one', async () => {
+      const mockAxios = createMockAxiosInstance(
+        Promise.resolve({ data: okBody() }),
+      );
+      mock.method(axios, 'create', () => mockAxios);
+
+      await runWithGqlHops(2, () => createIndex().getRootTx(DATA_ITEM_ID));
+
+      const config = (
+        mockAxios.get.mock.calls[0].arguments as unknown[]
+      )[1] as any;
+      assert.equal(config?.headers?.['X-AR-IO-Hops'], '3');
     });
   });
 });
