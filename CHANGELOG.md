@@ -42,16 +42,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   `--filter`. Rerunning a range resumes it. See `docs/cli.md`.
 
 - `GET /ar-io/offsets/:id` can answer an item nothing on the node places
-  from a remote root TX source (`peers`, `turbo` or `cdb-remote` in
-  `ROOT_TX_LOOKUP_ORDER`), after confirming the location by reading the
-  item's header from Arweave chunks, so gateway cores no longer answer 404
-  for items their indexer unbundled minutes ago. Opt in with
+  when a remote root TX source (`OFFSETS_REMOTE_LOOKUP_SOURCES`, default
+  `peers`) names its root: the answer is located from the bundle's own
+  index, read from Arweave chunks, so gateway cores no longer answer 404
+  for items their indexer unbundled minutes ago. A hint whose offsets
+  disagree with the index is a 404. Opt in with
   `OFFSETS_REMOTE_LOOKUP_ENABLED=true`; requests that came through another
   gateway (`X-AR-IO-Hops` >= 1, which the `peers` source now sends) never
-  trigger it. Misses are negative-cached
-  (`OFFSETS_REMOTE_NEGATIVE_CACHE_TTL_MS`), concurrent lookups for one ID
-  share one, and at most `OFFSETS_REMOTE_LOOKUP_MAX_CONCURRENCY` run at once
-  (others are a 404). Such answers are counted as `peer-verified` in
+  trigger it. Lookups have their own rate limit
+  (`OFFSETS_REMOTE_LOOKUP_RATE_PER_MINUTE`), a deadline
+  (`OFFSETS_REMOTE_LOOKUP_TIMEOUT_MS`), a negative cache
+  (`OFFSETS_REMOTE_NEGATIVE_CACHE_TTL_MS`) and a concurrency cap
+  (`OFFSETS_REMOTE_LOOKUP_MAX_CONCURRENCY`); concurrent lookups for one ID
+  share one. Such answers are counted as `peer-verified` in
   `offsets_lookup_total`.
 
 ### Changed

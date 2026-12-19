@@ -5,89 +5,331 @@
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
 import { LRUCache } from 'lru-cache';
+import { TokenBucket } from 'limiter';
+import winston from 'winston';
 
 import { RootTxLookupResult } from '../types.js';
+import {
+  IndexedRemoteLocation,
+  isCanonicalId,
+} from './ar-io-offsets-builder.js';
 
-/**
- * Source labels (see `CompositeRootTxIndex`) of the remote root TX sources an
- * offsets answer may come from: the ones that can carry complete root-relative
- * offsets. Never `graphql`, `gateways` or `hyperbeam`, and never the local
- * sources, which the route has already asked.
- */
-export const REMOTE_OFFSETS_SOURCES: ReadonlySet<string> = new Set([
-  'peers',
-  'turbo',
-  'cdb64-remote',
-]);
-
-/** Accepts only a remote result with both root offsets. */
-export const hasRootOffsets = (result: RootTxLookupResult): boolean =>
-  result.rootOffset !== undefined && result.rootDataOffset !== undefined;
-
-/**
- * The data attributes the data path stores after confirming a root TX index
- * location by its header (`RootParentDataSource`, the `root TX index` write):
- * the root and both offsets, and the sizes only when the source reported the
- * payload size.
- */
-export function confirmedLocationAttributes(
-  location: RootTxLookupResult & { rootOffset: number; rootDataOffset: number },
-): Record<string, unknown> {
-  const attributes: Record<string, unknown> = {
-    rootTransactionId: location.rootTxId,
-    rootDataItemOffset: location.rootOffset,
-    rootDataOffset: location.rootDataOffset,
+/** A root hint from a remote source, checked by {@link parseRemoteHint}. */
+export interface RemoteHint {
+  rootTxId: string;
+  /** What the source claimed; each is compared with the index walk. */
+  claimed: {
+    rootOffset?: number;
+    rootDataOffset?: number;
+    size?: number;
+    dataSize?: number;
   };
-  if (location.dataSize !== undefined) {
-    if (location.size !== undefined) {
-      attributes.itemSize = location.size;
-    }
-    attributes.size = location.dataSize;
-  }
-  return attributes;
 }
 
-/** Why a remote offsets lookup was not made or found nothing. */
-export type RemoteOffsetsOutcome =
-  | 'found'
-  | 'not_found'
-  | 'error'
-  | 'negative_cached'
-  | 'coalesced'
-  | 'saturated';
+const isOffset = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 
 /**
- * Guards the remote step of `GET /ar-io/offsets/:id` (a remote root TX lookup
- * plus a header read to confirm it), which a public request can trigger:
+ * Reads a remote root TX answer as a hint: the root it names, which must be a
+ * canonical ID other than `id`, and whatever offsets and sizes it claims,
+ * each a safe non-negative integer (offsets with a non-empty header between
+ * them) or absent. Its path and content type are ignored: everything
+ * answered is computed from the root's own bundle index.
  *
- * - a kill switch (`enabled`);
+ * @returns the hint, or `undefined` when the answer is unusable.
+ */
+export function parseRemoteHint(
+  id: string,
+  result: RootTxLookupResult | undefined,
+): RemoteHint | undefined {
+  if (result === undefined || result === null || typeof result !== 'object') {
+    return undefined;
+  }
+  const { rootTxId, rootOffset, rootDataOffset, size, dataSize } = result;
+  if (!isCanonicalId(id) || !isCanonicalId(rootTxId) || rootTxId === id) {
+    return undefined;
+  }
+  for (const value of [rootOffset, rootDataOffset, size, dataSize]) {
+    if (value !== undefined && !isOffset(value)) {
+      return undefined;
+    }
+  }
+  if (
+    rootOffset !== undefined &&
+    rootDataOffset !== undefined &&
+    rootDataOffset <= rootOffset
+  ) {
+    return undefined;
+  }
+  return {
+    rootTxId,
+    claimed: { rootOffset, rootDataOffset, size, dataSize },
+  };
+}
+
+/** A location computed from a root's bundle index. */
+export interface IndexLocation {
+  itemOffset: number;
+  dataOffset: number;
+  itemSize: number;
+  dataSize: number;
+  /** `[rootTxId, ...nested bundles]`, as the index walk took it. */
+  path: string[];
+}
+
+/**
+ * Locates `id` in `rootTxId` from the root's own bundle index, or `null`
+ * when the index does not place it there. Errors (including an abort) throw.
+ */
+export type LocateInIndex = (args: {
+  id: string;
+  rootTxId: string;
+  /** The hint's payload offset, to read only the item containing it. */
+  targetDataOffset?: number;
+  signal: AbortSignal;
+}) => Promise<IndexLocation | null>;
+
+/**
+ * Builds a {@link LocateInIndex} over the bundle index reader
+ * (`Ans104OffsetSource.locateDataItemInIndex`), with the data path's header
+ * check (`RootParentDataSource.confirmDataItemLocation`, #937) as a second
+ * check on the leaf: its ID, from the header's signature, must be `id` and
+ * its payload must start where the index says.
+ */
+export function createIndexLocator({
+  locateDataItemInIndex,
+  confirmDataItemLocation,
+}: {
+  locateDataItemInIndex: (
+    id: string,
+    rootTxId: string,
+    opts: { targetDataOffset?: number; signal?: AbortSignal },
+  ) => Promise<IndexLocation | null>;
+  confirmDataItemLocation: (location: {
+    id: string;
+    rootTxId: string;
+    itemOffset: number;
+    dataOffset: number;
+    dataSize: number;
+    signal?: AbortSignal;
+    source: string;
+  }) => Promise<boolean>;
+}): LocateInIndex {
+  return async ({ id, rootTxId, targetDataOffset, signal }) => {
+    const located = await locateDataItemInIndex(id, rootTxId, {
+      targetDataOffset,
+      signal,
+    });
+    if (located === null) {
+      return null;
+    }
+    const confirmed = await confirmDataItemLocation({
+      id,
+      rootTxId,
+      itemOffset: located.itemOffset,
+      dataOffset: located.dataOffset,
+      dataSize: located.dataSize,
+      signal,
+      source: 'offsets_remote',
+    });
+    return confirmed ? located : null;
+  };
+}
+
+/** How a remote offsets lookup ended. */
+export type RemoteLocateOutcome =
+  | { outcome: 'found'; location: IndexedRemoteLocation }
+  | { outcome: 'no_hint' | 'invalid_hint' | 'not_found' | 'mismatch' };
+
+/**
+ * Asks a remote source for a hint naming `id`'s root, then computes the
+ * location from that root's own bundle index. The hint's claims are never
+ * answered, only compared: when the hint claimed offsets or sizes and the
+ * index disagrees (including an index that does not place the item at the
+ * claimed payload offset), the outcome is `mismatch`, a red flag logged at
+ * warn. A hint without offsets is searched for by ID (`not_found` when the
+ * root's index does not contain it).
+ *
+ * Errors, including an abort of `signal`, throw.
+ */
+export async function locateFromRemoteHint({
+  id,
+  lookupHint,
+  locate,
+  signal,
+  log,
+}: {
+  id: string;
+  lookupHint: () => Promise<RootTxLookupResult | undefined>;
+  locate: LocateInIndex;
+  signal: AbortSignal;
+  log?: winston.Logger;
+}): Promise<RemoteLocateOutcome> {
+  const answer = await lookupHint();
+  signal.throwIfAborted();
+  if (answer === undefined) {
+    return { outcome: 'no_hint' };
+  }
+  const hint = parseRemoteHint(id, answer);
+  if (hint === undefined) {
+    return { outcome: 'invalid_hint' };
+  }
+  const { claimed } = hint;
+  const claimsOffsets =
+    claimed.rootOffset !== undefined || claimed.rootDataOffset !== undefined;
+  const located = await locate({
+    id,
+    rootTxId: hint.rootTxId,
+    targetDataOffset: claimed.rootDataOffset,
+    signal,
+  });
+  const disagrees =
+    located !== null &&
+    ((claimed.rootOffset !== undefined &&
+      claimed.rootOffset !== located.itemOffset) ||
+      (claimed.rootDataOffset !== undefined &&
+        claimed.rootDataOffset !== located.dataOffset) ||
+      (claimed.size !== undefined && claimed.size !== located.itemSize) ||
+      (claimed.dataSize !== undefined &&
+        claimed.dataSize !== located.dataSize));
+  if ((located === null && claimsOffsets) || disagrees) {
+    log?.warn(
+      'Remote offsets hint disagrees with the root bundle index; not answering',
+      {
+        id,
+        rootTxId: hint.rootTxId,
+        claimed,
+        located:
+          located === null
+            ? null
+            : {
+                itemOffset: located.itemOffset,
+                dataOffset: located.dataOffset,
+                itemSize: located.itemSize,
+                dataSize: located.dataSize,
+              },
+      },
+    );
+    return { outcome: 'mismatch' };
+  }
+  if (located === null) {
+    return { outcome: 'not_found' };
+  }
+  return {
+    outcome: 'found',
+    location: {
+      rootTxId: hint.rootTxId,
+      path: located.path,
+      rootOffset: located.itemOffset,
+      rootDataOffset: located.dataOffset,
+      size: located.itemSize,
+      dataSize: located.dataSize,
+    },
+  };
+}
+
+/** Why a remote offsets lookup was not made, or how it ended. */
+export type RemoteOffsetsOutcome =
+  | RemoteLocateOutcome['outcome']
+  | 'error'
+  | 'timeout'
+  | 'aborted'
+  | 'negative_cached'
+  | 'coalesced'
+  | 'saturated'
+  | 'rate_limited';
+
+/** Outcomes remembered as a miss for the negative-cache TTL. */
+const NEGATIVE_OUTCOMES: ReadonlySet<RemoteOffsetsOutcome> = new Set([
+  'no_hint',
+  'invalid_hint',
+  'not_found',
+  'mismatch',
+  'error',
+  'timeout',
+]);
+
+interface InFlight {
+  promise: Promise<IndexedRemoteLocation | undefined>;
+  controller: AbortController;
+  waiters: number;
+}
+
+/**
+ * Resolves with `promise`, or with `undefined` as soon as `signal` aborts.
+ * A later rejection of `promise` is handled, never left unhandled.
+ */
+function untilAborted<T>(
+  promise: Promise<T>,
+  signal: AbortSignal | undefined,
+): Promise<T | undefined> {
+  if (signal === undefined) {
+    return promise;
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => resolve(undefined);
+    if (signal.aborted) {
+      onAbort();
+    } else {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      (error) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
+/**
+ * Guards the remote step of `GET /ar-io/offsets/:id`, which a public request
+ * can trigger:
+ *
+ * - a kill switch (`enabled`); while off, nothing else is set up;
  * - loop prevention: only a request that has passed through no other gateway
- *   (`X-AR-IO-Hops` 0 or absent) may trigger it, so a peer asking us never
- *   makes us ask the network;
- * - a negative cache: an ID nothing confirmed is not looked up again for
- *   `negativeCacheTtlMs`;
+ *   (`X-AR-IO-Hops` 0 or absent) may trigger it;
+ * - a negative cache: an ID whose lookup ended without an answer (no hint, a
+ *   bad hint, not in the index, a mismatch, an error or the deadline) is not
+ *   looked up again for `negativeCacheTtlMs`;
  * - coalescing: concurrent requests for one ID share one lookup;
  * - a concurrency cap: with `maxConcurrency` lookups in flight, another ID is
- *   a miss at once rather than queued.
+ *   a miss at once rather than queued;
+ * - a token bucket of its own (`ratePerMinute`), checked before any remote
+ *   call, so random-ID traffic cannot drain the limits and breakers the data
+ *   path shares; when empty, a miss at once;
+ * - one deadline (`timeoutMs`) for the whole lookup, hint and index search;
+ *   when every request waiting on a lookup has gone away (client
+ *   disconnect), it is aborted. The slot is released however it ends.
+ *
+ * Rate-limited, saturated and client-aborted lookups are not negative-cached:
+ * they reached no answer.
  */
 export class RemoteOffsetsLookup {
   private readonly enabled: boolean;
   private readonly maxConcurrency: number;
+  private readonly timeoutMs: number;
   private readonly resolve: (
     id: string,
-  ) => Promise<RootTxLookupResult | undefined>;
+    signal: AbortSignal,
+  ) => Promise<RemoteLocateOutcome>;
   private readonly onOutcome?: (outcome: RemoteOffsetsOutcome) => void;
-  private readonly negativeCache: LRUCache<string, true>;
-  private readonly inFlight = new Map<
-    string,
-    Promise<RootTxLookupResult | undefined>
-  >();
+  private readonly negativeCache?: LRUCache<string, true>;
+  private readonly rateLimiter?: { tryRemoveTokens(count: number): boolean };
+  private readonly inFlight = new Map<string, InFlight>();
 
   constructor({
     enabled,
     maxConcurrency,
     negativeCacheTtlMs,
     negativeCacheMaxSize = 10_000,
+    timeoutMs,
+    ratePerMinute,
+    rateLimiter,
     resolve,
     onOutcome,
     now,
@@ -96,77 +338,171 @@ export class RemoteOffsetsLookup {
     maxConcurrency: number;
     negativeCacheTtlMs: number;
     negativeCacheMaxSize?: number;
-    /** The guarded lookup: returns only confirmed locations. */
-    resolve: (id: string) => Promise<RootTxLookupResult | undefined>;
-    /** Told the outcome of every attempted lookup, e.g. for a metric. */
+    /** Deadline for one whole lookup. */
+    timeoutMs: number;
+    /** Lookups started per minute (burst: up to 10). */
+    ratePerMinute: number;
+    /** Replaces the token bucket built from `ratePerMinute` (tests). */
+    rateLimiter?: { tryRemoveTokens(count: number): boolean };
+    resolve: (id: string, signal: AbortSignal) => Promise<RemoteLocateOutcome>;
+    /** Told the outcome of every request that could use it, e.g. a metric. */
     onOutcome?: (outcome: RemoteOffsetsOutcome) => void;
     /** Clock for the negative cache, in milliseconds (tests). */
     now?: () => number;
   }) {
     this.enabled = enabled;
     this.maxConcurrency = maxConcurrency;
+    this.timeoutMs = timeoutMs;
     this.resolve = resolve;
     this.onOutcome = onOutcome;
+    if (!enabled) {
+      // Nothing to set up, and nothing that could fail at startup.
+      return;
+    }
     this.negativeCache = new LRUCache<string, true>({
-      max: negativeCacheMaxSize,
+      max: Math.max(1, negativeCacheMaxSize),
       ttl: Math.max(1, negativeCacheTtlMs),
       ...(now !== undefined ? { perf: { now }, ttlResolution: 0 } : {}),
     });
+    if (rateLimiter !== undefined) {
+      this.rateLimiter = rateLimiter;
+    } else {
+      const burst = Math.max(1, Math.min(10, ratePerMinute));
+      const bucket = new TokenBucket({
+        bucketSize: burst,
+        tokensPerInterval: Math.max(1, ratePerMinute),
+        interval: 'minute',
+      });
+      // Seeded full, as PeersRootTxIndex does: the bucket bounds sustained
+      // load, not the first lookups after boot.
+      bucket.content = burst;
+      this.rateLimiter = bucket;
+    }
   }
 
   /**
    * The `lookupRemote` dependency for one offsets request, or `undefined`
    * when this request may not trigger a remote lookup (disabled, or `hops`
-   * says it came through another gateway).
+   * says it came through another gateway). `signal` is the request's own,
+   * aborted when the client goes away.
    */
   forRequest(
     id: string,
     hops: number,
-  ): (() => Promise<RootTxLookupResult | undefined>) | undefined {
+    signal?: AbortSignal,
+  ): (() => Promise<IndexedRemoteLocation | undefined>) | undefined {
     if (!this.enabled || hops > 0) {
       return undefined;
     }
-    return () => this.lookup(id);
+    return () => this.lookup(id, signal);
   }
 
   /** Looks `id` up through the guards. Never throws. */
-  async lookup(id: string): Promise<RootTxLookupResult | undefined> {
-    if (this.negativeCache.get(id) !== undefined) {
+  async lookup(
+    id: string,
+    signal?: AbortSignal,
+  ): Promise<IndexedRemoteLocation | undefined> {
+    if (!this.enabled || signal?.aborted === true) {
+      return undefined;
+    }
+    if (this.negativeCache?.get(id) !== undefined) {
       this.onOutcome?.('negative_cached');
       return undefined;
     }
     const pending = this.inFlight.get(id);
     if (pending !== undefined) {
       this.onOutcome?.('coalesced');
-      return pending;
+      return this.wait(pending, signal);
     }
     if (this.inFlight.size >= this.maxConcurrency) {
-      // Not cached as a miss: nothing was asked.
       this.onOutcome?.('saturated');
       return undefined;
     }
-    const lookup = this.run(id).finally(() => {
+    if (this.rateLimiter?.tryRemoveTokens(1) !== true) {
+      this.onOutcome?.('rate_limited');
+      return undefined;
+    }
+
+    const controller = new AbortController();
+    const entry: InFlight = {
+      controller,
+      waiters: 0,
+      promise: Promise.resolve(undefined),
+    };
+    entry.promise = this.run(id, controller).finally(() => {
       this.inFlight.delete(id);
     });
-    this.inFlight.set(id, lookup);
-    return lookup;
+    this.inFlight.set(id, entry);
+    return this.wait(entry, signal);
   }
 
-  private async run(id: string): Promise<RootTxLookupResult | undefined> {
-    let result: RootTxLookupResult | undefined;
+  /** Lookups in flight, each holding a concurrency slot. */
+  get inFlightCount(): number {
+    return this.inFlight.size;
+  }
+
+  /**
+   * Waits for a shared lookup on behalf of one request. An aborted request
+   * stops waiting, and the last waiter to go aborts the lookup.
+   */
+  private async wait(
+    entry: InFlight,
+    signal: AbortSignal | undefined,
+  ): Promise<IndexedRemoteLocation | undefined> {
+    entry.waiters++;
     try {
-      result = await this.resolve(id);
+      return await untilAborted(entry.promise, signal);
+    } finally {
+      entry.waiters--;
+      if (signal?.aborted === true && entry.waiters === 0) {
+        entry.controller.abort(
+          new DOMException('Every request went away', 'AbortError'),
+        );
+      }
+    }
+  }
+
+  private async run(
+    id: string,
+    controller: AbortController,
+  ): Promise<IndexedRemoteLocation | undefined> {
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort(
+        new DOMException('Remote offsets lookup timed out', 'TimeoutError'),
+      );
+    }, this.timeoutMs);
+    let outcome: RemoteOffsetsOutcome;
+    let location: IndexedRemoteLocation | undefined;
+    try {
+      // Raced with the abort, so a source that ignores the signal cannot
+      // hold the slot past the deadline.
+      const result = await untilAborted(
+        this.resolve(id, controller.signal),
+        controller.signal,
+      );
+      if (result === undefined) {
+        outcome = timedOut ? 'timeout' : 'aborted';
+      } else {
+        outcome = result.outcome;
+        if (result.outcome === 'found') {
+          location = result.location;
+        }
+      }
     } catch {
-      this.negativeCache.set(id, true);
-      this.onOutcome?.('error');
-      return undefined;
+      outcome = timedOut
+        ? 'timeout'
+        : controller.signal.aborted
+          ? 'aborted'
+          : 'error';
+    } finally {
+      clearTimeout(timer);
     }
-    if (result === undefined) {
-      this.negativeCache.set(id, true);
-      this.onOutcome?.('not_found');
-      return undefined;
+    if (NEGATIVE_OUTCOMES.has(outcome)) {
+      this.negativeCache?.set(id, true);
     }
-    this.onOutcome?.('found');
-    return result;
+    this.onOutcome?.(outcome);
+    return location;
   }
 }

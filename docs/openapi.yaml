@@ -806,14 +806,14 @@ paths:
         CDB64 index.
 
         With `OFFSETS_REMOTE_LOOKUP_ENABLED=true`, an ID nothing on this node
-        places is then looked up in the remote root TX sources of
-        `ROOT_TX_LOOKUP_ORDER` that carry complete offsets (`peers`, `turbo`,
-        `cdb-remote`). Such a location is answered only after the node has
-        read the item's ANS-104 header there from Arweave chunks and found
-        the requested item with its payload at `rootDataOffset`; like a CDB64
-        answer it carries no `contentType` or `dataSize`. Requests with
-        `X-AR-IO-Hops` of 1 or more never trigger this lookup (peers send it
-        when asking), and misses are negative-cached for
+        places is then looked up in `OFFSETS_REMOTE_LOOKUP_SOURCES` (default
+        `peers`) for a hint naming its root. The answer is located from the
+        bundle's own index: the offsets, `size`, `dataSize` and `path` are
+        the ones this node computes by reading that root's bundle header
+        tables from Arweave chunks, never the hint's. A hint whose offsets or
+        sizes disagree with the index is a 404. Requests with `X-AR-IO-Hops`
+        of 1 or more never trigger this lookup (peers send it when asking);
+        it is rate limited, and misses are negative-cached for
         `OFFSETS_REMOTE_NEGATIVE_CACHE_TTL_MS`.
 
         Offsets resolve for any data item this node has unbundled and indexed,

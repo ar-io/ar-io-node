@@ -35,11 +35,9 @@ import { SamplingContiguousDataSource } from './data/sampling-contiguous-data-so
 import { SequentialDataSource } from './data/sequential-data-source.js';
 import { TxChunksDataSource } from './data/tx-chunks-data-source.js';
 import { RootParentDataSource } from './data/root-parent-data-source.js';
-import { verifyRemoteRootTxOffsets } from './routes/ar-io-offsets-builder.js';
 import {
-  confirmedLocationAttributes,
-  hasRootOffsets,
-  REMOTE_OFFSETS_SOURCES,
+  createIndexLocator,
+  locateFromRemoteHint,
   RemoteOffsetsLookup,
 } from './routes/ar-io-offsets-remote.js';
 import { Ans104OffsetSource } from './data/ans104-offset-source.js';
@@ -1576,44 +1574,37 @@ const txChunksOffsetAwareSource = new RootParentDataSource({
 
 /**
  * The remote fallback of `GET /ar-io/offsets/:id` (OFFSETS_REMOTE_LOOKUP_*):
- * asks only the remote root TX sources that can carry complete offsets, then
- * confirms the location by reading the item's header from Arweave chunks
- * (which also proves the root is an L1 transaction holding those bytes)
- * before it may be answered, and caches a confirmed location in data
- * attributes exactly as the data path does after its own confirmation.
+ * asks only the configured remote root TX sources for a hint naming the
+ * item's root, then computes the location from that root's own bundle index,
+ * read from Arweave chunks (which also proves the root is an L1 transaction
+ * holding those bytes), with the data path's header check on the leaf.
+ * Nothing is written to data attributes.
  */
+const offsetsRemoteLocator = createIndexLocator({
+  locateDataItemInIndex: (id, rootTxId, opts) =>
+    ans104ChunksOffsetSource.locateDataItemInIndex(id, rootTxId, opts),
+  confirmDataItemLocation: (location) =>
+    txChunksOffsetAwareSource.confirmDataItemLocation(location),
+});
+
 export const offsetsRemoteLookup = new RemoteOffsetsLookup({
   enabled: config.OFFSETS_REMOTE_LOOKUP_ENABLED,
   maxConcurrency: config.OFFSETS_REMOTE_LOOKUP_MAX_CONCURRENCY,
   negativeCacheTtlMs: config.OFFSETS_REMOTE_NEGATIVE_CACHE_TTL_MS,
+  timeoutMs: config.OFFSETS_REMOTE_LOOKUP_TIMEOUT_MS,
+  ratePerMinute: config.OFFSETS_REMOTE_LOOKUP_RATE_PER_MINUTE,
   onOutcome: (outcome) => metrics.offsetsRemoteLookupTotal.inc({ outcome }),
-  resolve: (id) =>
-    verifyRemoteRootTxOffsets({
+  resolve: (id, signal) =>
+    locateFromRemoteHint({
       id,
-      lookupRemote: () =>
+      signal,
+      log,
+      lookupHint: () =>
         rootTxIndex.getRootTx(id, {
-          sources: REMOTE_OFFSETS_SOURCES,
-          accept: hasRootOffsets,
+          sources: config.OFFSETS_REMOTE_LOOKUP_SOURCES,
+          accept: (result) => result.rootTxId !== id,
         }),
-      confirmLocation: (location) =>
-        txChunksOffsetAwareSource.confirmDataItemLocation({
-          ...location,
-          signal: AbortSignal.timeout(config.OFFSETS_REMOTE_CONFIRM_TIMEOUT_MS),
-          source: 'offsets_remote',
-        }),
-      onConfirmed: async (location) => {
-        try {
-          await dataAttributesStore.setDataAttributes(
-            id,
-            confirmedLocationAttributes(location),
-          );
-        } catch (error: any) {
-          log.warn('Failed to store attributes (offsets remote lookup)', {
-            id,
-            error: error.message,
-          });
-        }
-      },
+      locate: offsetsRemoteLocator,
     }),
 });
 

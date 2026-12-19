@@ -1840,13 +1840,13 @@ export const x402PaymentSettledUsdcCounter = new promClient.Counter({
 // lookup's probes.
 export const offsetsLookupTotal = new promClient.Counter({
   name: 'offsets_lookup_total',
-  help: 'GET /ar-io/offsets/:id answers by source (db, cdb64, l1 for a stable L1 transaction, peer-verified for a remote location confirmed by its header, or none for a 404)',
+  help: 'GET /ar-io/offsets/:id answers by source (db, cdb64, l1 for a stable L1 transaction, peer-verified for a location computed from the bundle index of a root a remote source named, or none for a 404)',
   labelNames: ['source'] as const,
 });
 
 export const offsetsRemoteLookupTotal = new promClient.Counter({
   name: 'offsets_remote_lookup_total',
-  help: 'Remote lookups attempted by GET /ar-io/offsets/:id when nothing local placed the ID (OFFSETS_REMOTE_LOOKUP_ENABLED), by outcome: found (confirmed), not_found (no remote location, or not confirmed), error, negative_cached, coalesced (joined an in-flight lookup) or saturated (OFFSETS_REMOTE_LOOKUP_MAX_CONCURRENCY reached; 404 without asking)',
+  help: 'Remote lookups by GET /ar-io/offsets/:id for an ID nothing local placed (OFFSETS_REMOTE_LOOKUP_ENABLED), by outcome: found (located from the named root\'s bundle index), no_hint, invalid_hint, not_found (the root\'s index does not contain the ID), mismatch (the hint\'s offsets or sizes disagree with the index; a red flag, logged at warn), error, timeout (OFFSETS_REMOTE_LOOKUP_TIMEOUT_MS), aborted (every client went away), negative_cached, coalesced (joined an in-flight lookup), saturated (OFFSETS_REMOTE_LOOKUP_MAX_CONCURRENCY) or rate_limited (OFFSETS_REMOTE_LOOKUP_RATE_PER_MINUTE)',
   labelNames: ['outcome'] as const,
 });
 

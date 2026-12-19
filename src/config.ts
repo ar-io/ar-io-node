@@ -21,6 +21,7 @@ import { verificationPriorities } from './constants.js';
 import {
   DEFAULT_CDB64_ROOT_TX_INDEX_SOURCES,
   DEFAULT_ROOT_TX_LOOKUP_ORDER,
+  parseOffsetsRemoteLookupSources,
 } from './lib/root-tx-defaults.js';
 
 //
@@ -771,36 +772,47 @@ export const PEERS_ROOT_TX_RATE_LIMIT_INTERVAL = env.varOrDefault(
 
 // `GET /ar-io/offsets/:id` fallback to remote root TX sources. When nothing on
 // this node places an ID (local index, local CDB64, stable L1 check), the
-// route may ask the remote sources in ROOT_TX_LOOKUP_ORDER that can carry
-// complete offsets (`peers`, `turbo`, `cdb-remote`; never `graphql`,
-// `gateways` or `hyperbeam`) and answers only once it has confirmed the
-// location by reading the item's header from Arweave chunks. Off by default:
-// the endpoint otherwise never makes a network request, and the default
-// lookup order includes `cdb-remote`. Requests that arrived through another
-// gateway (`X-AR-IO-Hops` >= 1) never trigger it.
+// route may ask the sources in OFFSETS_REMOTE_LOOKUP_SOURCES (of those in
+// ROOT_TX_LOOKUP_ORDER) for a hint naming the item's root, and answers only
+// with the location it computes itself from that root's own bundle index
+// (read from Arweave chunks). Off by default: the endpoint otherwise never
+// makes a network request. Requests that arrived through another gateway
+// (`X-AR-IO-Hops` >= 1) never trigger it.
 export const OFFSETS_REMOTE_LOOKUP_ENABLED =
   env.varOrDefault('OFFSETS_REMOTE_LOOKUP_ENABLED', 'false') === 'true';
 
-// Remote offsets lookups (lookup + header confirmation) in flight at once.
-// When all are busy, a request for another ID is answered 404 at once rather
-// than queued.
-export const OFFSETS_REMOTE_LOOKUP_MAX_CONCURRENCY = +env.varOrDefault(
+// Root TX sources asked for a hint, by source label: `peers` (default),
+// `turbo`, `cdb64-remote`. Anything else is a startup error.
+export const OFFSETS_REMOTE_LOOKUP_SOURCES = parseOffsetsRemoteLookupSources(
+  env.varOrDefault('OFFSETS_REMOTE_LOOKUP_SOURCES', 'peers'),
+);
+
+// Remote offsets lookups in flight at once. When all are busy, a request for
+// another ID is answered 404 at once rather than queued.
+export const OFFSETS_REMOTE_LOOKUP_MAX_CONCURRENCY = env.positiveIntOrDefault(
   'OFFSETS_REMOTE_LOOKUP_MAX_CONCURRENCY',
-  '8',
+  8,
 );
 
-// How long an ID no remote source placed (or whose location was not
-// confirmed) is answered 404 without asking again.
-export const OFFSETS_REMOTE_NEGATIVE_CACHE_TTL_MS = +env.varOrDefault(
+// Remote offsets lookups started per minute (burst up to 10), on a token
+// bucket of their own. When it is empty, a request is a 404 at once.
+export const OFFSETS_REMOTE_LOOKUP_RATE_PER_MINUTE = env.positiveIntOrDefault(
+  'OFFSETS_REMOTE_LOOKUP_RATE_PER_MINUTE',
+  120,
+);
+
+// Deadline for one whole remote offsets lookup (the hint and the bundle index
+// search); past it the request is a 404.
+export const OFFSETS_REMOTE_LOOKUP_TIMEOUT_MS = env.positiveIntOrDefault(
+  'OFFSETS_REMOTE_LOOKUP_TIMEOUT_MS',
+  10000,
+);
+
+// How long an ID whose remote lookup found nothing (or a mismatch, an error
+// or the deadline) is answered 404 without being looked up again.
+export const OFFSETS_REMOTE_NEGATIVE_CACHE_TTL_MS = env.positiveIntOrDefault(
   'OFFSETS_REMOTE_NEGATIVE_CACHE_TTL_MS',
-  '30000',
-);
-
-// Deadline for confirming a remote location by its header; past it the
-// location is unconfirmed and the request is a 404.
-export const OFFSETS_REMOTE_CONFIRM_TIMEOUT_MS = +env.varOrDefault(
-  'OFFSETS_REMOTE_CONFIRM_TIMEOUT_MS',
-  '10000',
+  30000,
 );
 
 // Chain-anchored chunk metadata source (offset → tx + data_root via

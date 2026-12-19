@@ -294,13 +294,14 @@ arIoRouter.get('/ar-io/info', arIoInfoHandler);
  * or two per local CDB64 source.
  *
  * With `OFFSETS_REMOTE_LOOKUP_ENABLED`, an ID nothing local places is then
- * asked of the remote root TX sources that carry complete offsets (`peers`,
- * `turbo`, `cdb-remote`), and a location they give is answered (source
- * `peer-verified`, no `dataSize` or `contentType`) only after this node has
- * read the item's header there from Arweave chunks and found the requested
- * item. That step is skipped for requests carrying `X-AR-IO-Hops` >= 1, is
- * negative-cached, coalesced per ID and capped
- * (`OFFSETS_REMOTE_LOOKUP_MAX_CONCURRENCY`; a 404 when saturated).
+ * looked up in `OFFSETS_REMOTE_LOOKUP_SOURCES` (default `peers`) for a hint
+ * naming its root, and answered (source `peer-verified`) only with the
+ * offsets, sizes and path this node computes from that root's own bundle
+ * index, read from Arweave chunks; a hint whose claims disagree with the
+ * index is a 404. That step is skipped for requests carrying `X-AR-IO-Hops`
+ * >= 1, is rate limited, negative-cached, coalesced per ID, capped
+ * (`OFFSETS_REMOTE_LOOKUP_MAX_CONCURRENCY`) and bounded by one deadline; a
+ * rate-limited or saturated request is a 404 at once.
  *
  * When the root is a stable transaction with a recorded offset, the answer also
  * carries its absolute Arweave offsets (`rootArweaveStartOffset`,
@@ -326,6 +327,13 @@ arIoRouter.get('/ar-io/offsets/:id', async (req: Request, res: Response) => {
     return;
   }
 
+  const clientGone = new AbortController();
+  res.on('close', () => {
+    if (!res.writableEnded) {
+      clientGone.abort();
+    }
+  });
+
   try {
     const resolved = await resolveRootTxOffsets({
       id,
@@ -335,9 +343,12 @@ arIoRouter.get('/ar-io/offsets/:id', async (req: Request, res: Response) => {
         system.rootArweaveLocationSource.getRootArweaveLocation(txId),
       // Only for a request no other gateway forwarded (hops 0 or absent):
       // a peer asking us never makes us ask the network.
+      // Aborted when the client goes away, so a lookup nobody waits for any
+      // more is abandoned.
       lookupRemote: system.offsetsRemoteLookup.forRequest(
         id,
         parseGqlHops(req.headers[headerNames.hops.toLowerCase()]),
+        clientGone.signal,
       ),
     });
 
