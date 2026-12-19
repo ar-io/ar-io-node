@@ -13,6 +13,7 @@ import {
   rootArweaveCandidate,
 } from '../data/root-arweave-location-source.js';
 import { formatContentDigest } from '../lib/digest.js';
+import { isValidDataId } from '../lib/validation.js';
 import { ContiguousDataAttributes, RootTxLookupResult } from '../types.js';
 
 /**
@@ -94,12 +95,17 @@ export function buildRootTxOffsets(
   };
 }
 
-/** Which lookup answered an offsets request. */
-export type RootTxOffsetsSource = 'db' | 'cdb64' | 'l1';
+/**
+ * Which lookup answered an offsets request. `peer-verified` is a location from
+ * a remote root TX source (a peer's `/ar-io/offsets`, Turbo, or a remote
+ * CDB64 index) that this node confirmed by reading the item's header at it.
+ */
+export type RootTxOffsetsSource = 'db' | 'cdb64' | 'l1' | 'peer-verified';
 
 /**
- * Answers `GET /ar-io/offsets/:id` from this node's own data, never from the
- * network.
+ * Answers `GET /ar-io/offsets/:id` from this node's own data, and, only when
+ * that places nothing and `lookupRemote` is given, from a remote location
+ * this node has confirmed by its header (source `peer-verified`).
  *
  * The local index is asked first, exactly as before. When it can't place the
  * item, or places it without offsets, installed CDB64 indexes (such as bands
@@ -125,6 +131,7 @@ export async function resolveRootTxOffsets({
   attributes,
   lookupLocalCdb64,
   getRootArweaveLocation,
+  lookupRemote,
 }: {
   /** The requested ID; required for the Arweave offsets and L1 answers. */
   id?: string;
@@ -137,6 +144,16 @@ export async function resolveRootTxOffsets({
   getRootArweaveLocation?: (
     txId: string,
   ) => Promise<RootArweaveLocation | undefined>;
+  /**
+   * Asked only when nothing local places the ID (the local index, local
+   * CDB64 indexes and, given `getRootArweaveLocation`, the stable L1 check
+   * all miss). It must return only a location this node has confirmed by
+   * reading the item's header there ({@link verifyRemoteRootTxOffsets}).
+   * The answer is checked again ({@link validateRemoteRootTxOffsets}) and
+   * returned with source `peer-verified`. A lookup that throws is a miss.
+   * When omitted, nothing but this node's own data is asked.
+   */
+  lookupRemote?: () => Promise<RootTxLookupResult | undefined>;
 }): Promise<
   { offsets: RootTxOffsetsResponse; source: RootTxOffsetsSource } | undefined
 > {
@@ -144,8 +161,14 @@ export async function resolveRootTxOffsets({
     attributes,
     lookupLocalCdb64,
   });
-  if (id === undefined || getRootArweaveLocation === undefined) {
+  if (id === undefined) {
     return resolved;
+  }
+  if (getRootArweaveLocation === undefined) {
+    if (resolved !== undefined) {
+      return resolved;
+    }
+    return resolveRemoteRootTxOffsets({ id, lookupRemote });
   }
 
   if (resolved !== undefined) {
@@ -191,12 +214,17 @@ export async function resolveRootTxOffsets({
   // without item offsets, the shape root TX indexes already use for an L1
   // root, so a consuming peer passes it through instead of reading an item
   // header at offset 0.
-  if (rootArweaveCandidate(id, attributes ?? EMPTY_ATTRIBUTES) !== id) {
-    return undefined;
-  }
-  const location = await getRootArweaveLocation(id);
+  const location =
+    rootArweaveCandidate(id, attributes ?? EMPTY_ATTRIBUTES) === id
+      ? await getRootArweaveLocation(id)
+      : undefined;
   if (location === undefined) {
-    return undefined;
+    // Nothing on this node places the ID: last, a confirmed remote location.
+    return resolveRemoteRootTxOffsets({
+      id,
+      lookupRemote,
+      getRootArweaveLocation,
+    });
   }
   return {
     offsets: {
@@ -209,6 +237,227 @@ export async function resolveRootTxOffsets({
       dataArweaveStartOffset: location.startOffset,
     },
     source: 'l1',
+  };
+}
+
+/**
+ * The remote step of {@link resolveRootTxOffsets}: a location `lookupRemote`
+ * confirmed, re-checked, in the CDB64 answer's shape (never `dataSize` or
+ * `contentType`), plus the root's absolute Arweave offsets when
+ * `getRootArweaveLocation` knows the root, exactly as for a CDB64 answer.
+ */
+async function resolveRemoteRootTxOffsets({
+  id,
+  lookupRemote,
+  getRootArweaveLocation,
+}: {
+  id: string;
+  lookupRemote?: () => Promise<RootTxLookupResult | undefined>;
+  getRootArweaveLocation?: (
+    txId: string,
+  ) => Promise<RootArweaveLocation | undefined>;
+}): Promise<
+  { offsets: RootTxOffsetsResponse; source: RootTxOffsetsSource } | undefined
+> {
+  if (lookupRemote === undefined) {
+    return undefined;
+  }
+  let remote: RootTxLookupResult | undefined;
+  try {
+    remote = await lookupRemote();
+  } catch {
+    return undefined;
+  }
+  const checked = validateRemoteRootTxOffsets(id, remote);
+  if (checked === undefined) {
+    return undefined;
+  }
+  const offsets: RootTxOffsetsResponse = {
+    rootTxId: checked.rootTxId,
+    path: checked.path,
+    rootOffset: checked.rootOffset,
+    rootDataOffset: checked.rootDataOffset,
+    size: checked.size,
+  };
+  const location = await getRootArweaveLocation?.(checked.rootTxId);
+  if (location !== undefined) {
+    offsets.rootArweaveStartOffset = location.startOffset;
+    offsets.rootArweaveDataSize = location.dataSize;
+    offsets.itemArweaveStartOffset = location.startOffset + checked.rootOffset;
+    offsets.dataArweaveStartOffset =
+      location.startOffset + checked.rootDataOffset;
+  }
+  return { offsets, source: 'peer-verified' };
+}
+
+/** A remote location that passed {@link validateRemoteRootTxOffsets}. */
+export interface CheckedRemoteRootTxOffsets {
+  rootTxId: string;
+  path?: string[];
+  rootOffset: number;
+  rootDataOffset: number;
+  /** Total item size (header + payload), when the source gave it. */
+  size?: number;
+  /** Payload size, when the source gave it. */
+  dataSize?: number;
+  /**
+   * Payload size to bound the header read with: `dataSize`, else derived
+   * from `size` and the header length the offsets imply.
+   */
+  boundDataSize: number;
+}
+
+const isOffset = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+
+/**
+ * Structural checks on a location from a remote root TX source, before any
+ * read is spent confirming it:
+ * - `rootTxId` is a valid ID other than `id` (an L1 answer is not a location);
+ * - `rootOffset` and `rootDataOffset` are safe non-negative integers with
+ *   room for a header between them (`rootDataOffset > rootOffset`);
+ * - `size`, when given, is a safe non-negative integer the payload offset
+ *   fits in (`rootDataOffset <= rootOffset + size`; equal for an empty
+ *   payload), and `dataSize`, when given with it, is exactly the rest;
+ * - a `path`, when given, starts at the root and does not name the item.
+ *   The offsets are root-relative whatever the nesting, which is what the
+ *   header read confirms; the path's inner bundles are passed on unconfirmed,
+ *   exactly as a local CDB64 answer's are;
+ * - `size` or `dataSize` is given, so the header read can be bounded.
+ *
+ * @returns the checked location, or `undefined` when any check fails.
+ */
+export function validateRemoteRootTxOffsets(
+  id: string,
+  result: RootTxLookupResult | undefined,
+): CheckedRemoteRootTxOffsets | undefined {
+  if (result === undefined || result === null || typeof result !== 'object') {
+    return undefined;
+  }
+  const { rootTxId, path, rootOffset, rootDataOffset, size, dataSize } = result;
+  if (
+    typeof rootTxId !== 'string' ||
+    !isValidDataId(rootTxId) ||
+    rootTxId === id
+  ) {
+    return undefined;
+  }
+  if (
+    !isOffset(rootOffset) ||
+    !isOffset(rootDataOffset) ||
+    rootDataOffset <= rootOffset
+  ) {
+    return undefined;
+  }
+  const headerSize = rootDataOffset - rootOffset;
+  if (size !== undefined && (!isOffset(size) || headerSize > size)) {
+    return undefined;
+  }
+  if (
+    dataSize !== undefined &&
+    (!isOffset(dataSize) ||
+      (size !== undefined && dataSize !== size - headerSize))
+  ) {
+    return undefined;
+  }
+  if (
+    path !== undefined &&
+    (!Array.isArray(path) ||
+      path.length === 0 ||
+      path[0] !== rootTxId ||
+      !path.every(
+        (entry) => typeof entry === 'string' && isValidDataId(entry),
+      ) ||
+      path.includes(id))
+  ) {
+    return undefined;
+  }
+  const boundDataSize =
+    dataSize ?? (size !== undefined ? size - headerSize : undefined);
+  if (boundDataSize === undefined) {
+    return undefined;
+  }
+  return {
+    rootTxId,
+    path: path === undefined ? undefined : [...path],
+    rootOffset,
+    rootDataOffset,
+    size,
+    dataSize,
+    boundDataSize,
+  };
+}
+
+/** Confirms a data item location by reading the item's header there. */
+export type ConfirmItemLocation = (location: {
+  id: string;
+  rootTxId: string;
+  itemOffset: number;
+  dataOffset: number;
+  dataSize: number;
+}) => Promise<boolean>;
+
+/**
+ * Asks a remote root TX source for `id` and returns its location only once
+ * this node has confirmed it: the answer passes
+ * {@link validateRemoteRootTxOffsets}, then `confirmLocation` reads the
+ * ANS-104 header at `(rootTxId, rootOffset)` and finds the requested item
+ * there with its payload at `rootDataOffset` (ar-io/ar-io-node#937).
+ *
+ * A lookup or confirmation that throws (a read failure, a timeout) and a
+ * location that is not confirmed are all misses. `onConfirmed` is told about
+ * a confirmed location, e.g. to cache it; it must not throw.
+ *
+ * @returns the confirmed location, or `undefined`.
+ */
+export async function verifyRemoteRootTxOffsets({
+  id,
+  lookupRemote,
+  confirmLocation,
+  onConfirmed,
+}: {
+  id: string;
+  lookupRemote: () => Promise<RootTxLookupResult | undefined>;
+  confirmLocation: ConfirmItemLocation;
+  onConfirmed?: (location: CheckedRemoteRootTxOffsets) => Promise<void> | void;
+}): Promise<RootTxLookupResult | undefined> {
+  let remote: RootTxLookupResult | undefined;
+  try {
+    remote = await lookupRemote();
+  } catch {
+    return undefined;
+  }
+  const checked = validateRemoteRootTxOffsets(id, remote);
+  if (checked === undefined) {
+    return undefined;
+  }
+  let confirmed: boolean;
+  try {
+    confirmed = await confirmLocation({
+      id,
+      rootTxId: checked.rootTxId,
+      itemOffset: checked.rootOffset,
+      dataOffset: checked.rootDataOffset,
+      dataSize: checked.boundDataSize,
+    });
+  } catch {
+    return undefined;
+  }
+  if (confirmed !== true) {
+    return undefined;
+  }
+  try {
+    await onConfirmed?.(checked);
+  } catch {
+    // Caching a confirmed location is best effort; the answer stands.
+  }
+  return {
+    rootTxId: checked.rootTxId,
+    path: checked.path,
+    rootOffset: checked.rootOffset,
+    rootDataOffset: checked.rootDataOffset,
+    size: checked.size,
+    dataSize: checked.dataSize,
   };
 }
 

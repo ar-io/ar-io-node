@@ -12,8 +12,11 @@ import request from 'supertest';
 
 import {
   buildRootTxOffsets,
+  ConfirmItemLocation,
   resolveRootTxOffsets,
   sendRootTxOffsets,
+  validateRemoteRootTxOffsets,
+  verifyRemoteRootTxOffsets,
 } from './ar-io-offsets-builder.js';
 import { createHttpSigMiddleware } from '../middleware/httpsig.js';
 import { buildSignatureBase, deriveKeyId } from '../lib/httpsig.js';
@@ -550,4 +553,402 @@ describe('signed /ar-io/offsets answers with Arweave offsets', () => {
       assert.equal(ok, true, 'signature verifies with the gateway key');
     });
   }
+});
+
+describe('resolveRootTxOffsets with a verified remote fallback', () => {
+  const ITEM_ID = 'wndEaLf1BwnhuNmpDisdl0wWLnIrsVhQnPE0W24cWM8';
+  const ROOT_START = 392971320336631;
+  const ROOT_SIZE = 3555491;
+  const noCdb64 = async () => undefined;
+  const stableRoots =
+    (ids: string[]) =>
+    async (
+      txId: string,
+    ): Promise<{ startOffset: number; dataSize: number } | undefined> =>
+      ids.includes(txId)
+        ? { startOffset: ROOT_START, dataSize: ROOT_SIZE }
+        : undefined;
+  /** A complete location as an indexer peer answers it. */
+  const remoteAnswer = (
+    overrides: Partial<RootTxLookupResult> = {},
+  ): RootTxLookupResult => ({
+    rootTxId: ROOT_TX_ID,
+    path: [ROOT_TX_ID],
+    rootOffset: 19512,
+    rootDataOffset: 20788,
+    contentType: 'application/json',
+    size: 1293,
+    dataSize: 17,
+    ...overrides,
+  });
+  /** A remote lookup that must never be asked. */
+  const forbiddenRemote = () => {
+    const calls: number[] = [];
+    return {
+      calls,
+      lookupRemote: async () => {
+        calls.push(1);
+        return remoteAnswer();
+      },
+    };
+  };
+  /** A remote lookup that verifies `answer` with `confirm`. */
+  const verified = (
+    answer: RootTxLookupResult | undefined | (() => Promise<never>),
+    confirm: ConfirmItemLocation,
+  ) => {
+    const confirmCalls: Parameters<ConfirmItemLocation>[0][] = [];
+    const lookups: number[] = [];
+    return {
+      confirmCalls,
+      lookups,
+      lookupRemote: () =>
+        verifyRemoteRootTxOffsets({
+          id: ITEM_ID,
+          lookupRemote: async () => {
+            lookups.push(1);
+            return typeof answer === 'function' ? answer() : answer;
+          },
+          confirmLocation: async (location) => {
+            confirmCalls.push(location);
+            return confirm(location);
+          },
+        }),
+    };
+  };
+
+  describe('is never asked when something local answers', () => {
+    it('local index with offsets', async () => {
+      const remote = forbiddenRemote();
+      const result = await resolveRootTxOffsets({
+        id: ITEM_ID,
+        attributes: attributes({ parentId: ROOT_TX_ID }),
+        lookupLocalCdb64: noCdb64,
+        getRootArweaveLocation: stableRoots([ROOT_TX_ID]),
+        lookupRemote: remote.lookupRemote,
+      });
+      const without = await resolveRootTxOffsets({
+        id: ITEM_ID,
+        attributes: attributes({ parentId: ROOT_TX_ID }),
+        lookupLocalCdb64: noCdb64,
+        getRootArweaveLocation: stableRoots([ROOT_TX_ID]),
+      });
+      assert.equal(result?.source, 'db');
+      assert.deepEqual(result, without);
+      assert.equal(remote.calls.length, 0);
+    });
+
+    it('local index without offsets (root only)', async () => {
+      const remote = forbiddenRemote();
+      const partial = attributes({
+        rootDataItemOffset: undefined,
+        rootDataOffset: undefined,
+      });
+      const result = await resolveRootTxOffsets({
+        id: ITEM_ID,
+        attributes: partial,
+        lookupLocalCdb64: noCdb64,
+        getRootArweaveLocation: stableRoots([]),
+        lookupRemote: remote.lookupRemote,
+      });
+      const without = await resolveRootTxOffsets({
+        id: ITEM_ID,
+        attributes: partial,
+        lookupLocalCdb64: noCdb64,
+        getRootArweaveLocation: stableRoots([]),
+      });
+      assert.equal(result?.source, 'db');
+      assert.equal(result?.offsets.rootOffset, undefined);
+      assert.deepEqual(result, without);
+      assert.equal(remote.calls.length, 0);
+    });
+
+    it('local CDB64 hit', async () => {
+      const remote = forbiddenRemote();
+      const cdb = async () => ({
+        rootTxId: ROOT_TX_ID,
+        rootOffset: 500,
+        rootDataOffset: 600,
+      });
+      const result = await resolveRootTxOffsets({
+        id: ITEM_ID,
+        attributes: undefined,
+        lookupLocalCdb64: cdb,
+        getRootArweaveLocation: stableRoots([ROOT_TX_ID]),
+        lookupRemote: remote.lookupRemote,
+      });
+      const without = await resolveRootTxOffsets({
+        id: ITEM_ID,
+        attributes: undefined,
+        lookupLocalCdb64: cdb,
+        getRootArweaveLocation: stableRoots([ROOT_TX_ID]),
+      });
+      assert.equal(result?.source, 'cdb64');
+      assert.deepEqual(result, without);
+      assert.equal(remote.calls.length, 0);
+    });
+
+    it('stable L1 transaction', async () => {
+      const remote = forbiddenRemote();
+      const l1 = attributes({ rootTransactionId: undefined });
+      const result = await resolveRootTxOffsets({
+        id: ROOT_TX_ID,
+        attributes: l1,
+        lookupLocalCdb64: noCdb64,
+        getRootArweaveLocation: stableRoots([ROOT_TX_ID]),
+        lookupRemote: remote.lookupRemote,
+      });
+      const without = await resolveRootTxOffsets({
+        id: ROOT_TX_ID,
+        attributes: l1,
+        lookupLocalCdb64: noCdb64,
+        getRootArweaveLocation: stableRoots([ROOT_TX_ID]),
+      });
+      assert.equal(result?.source, 'l1');
+      assert.deepEqual(result, without);
+      assert.equal(remote.calls.length, 0);
+    });
+
+    it('is a miss, as today, when no remote lookup is given', async () => {
+      const result = await resolveRootTxOffsets({
+        id: ITEM_ID,
+        attributes: undefined,
+        lookupLocalCdb64: noCdb64,
+        getRootArweaveLocation: stableRoots([ROOT_TX_ID]),
+      });
+      assert.equal(result, undefined);
+    });
+  });
+
+  it('answers a complete, confirmed remote location as peer-verified', async () => {
+    const remote = verified(remoteAnswer(), async () => true);
+    const result = await resolveRootTxOffsets({
+      id: ITEM_ID,
+      attributes: undefined,
+      lookupLocalCdb64: noCdb64,
+      getRootArweaveLocation: stableRoots([]),
+      lookupRemote: remote.lookupRemote,
+    });
+
+    assert.equal(result?.source, 'peer-verified');
+    // The CDB64 answer's shape: no dataSize or contentType from a remote claim.
+    assert.deepEqual(result?.offsets, {
+      rootTxId: ROOT_TX_ID,
+      path: [ROOT_TX_ID],
+      rootOffset: 19512,
+      rootDataOffset: 20788,
+      size: 1293,
+    });
+    assert.deepEqual(remote.confirmCalls, [
+      {
+        id: ITEM_ID,
+        rootTxId: ROOT_TX_ID,
+        itemOffset: 19512,
+        dataOffset: 20788,
+        dataSize: 17,
+      },
+    ]);
+  });
+
+  it('bounds the confirmation read by the item size when no payload size is given', async () => {
+    const remote = verified(
+      remoteAnswer({ dataSize: undefined }),
+      async () => true,
+    );
+    const result = await resolveRootTxOffsets({
+      id: ITEM_ID,
+      attributes: undefined,
+      lookupLocalCdb64: noCdb64,
+      lookupRemote: remote.lookupRemote,
+    });
+    assert.equal(result?.source, 'peer-verified');
+    assert.equal(remote.confirmCalls[0].dataSize, 17);
+  });
+
+  it('adds absolute Arweave offsets when the root is stable', async () => {
+    const result = await resolveRootTxOffsets({
+      id: ITEM_ID,
+      attributes: undefined,
+      lookupLocalCdb64: noCdb64,
+      getRootArweaveLocation: stableRoots([ROOT_TX_ID]),
+      lookupRemote: verified(remoteAnswer(), async () => true).lookupRemote,
+    });
+
+    assert.equal(result?.source, 'peer-verified');
+    assert.equal(result?.offsets.rootArweaveStartOffset, ROOT_START);
+    assert.equal(result?.offsets.rootArweaveDataSize, ROOT_SIZE);
+    assert.equal(result?.offsets.itemArweaveStartOffset, ROOT_START + 19512);
+    assert.equal(result?.offsets.dataArweaveStartOffset, ROOT_START + 20788);
+  });
+
+  it('adds no absolute offsets when the root is unknown', async () => {
+    const result = await resolveRootTxOffsets({
+      id: ITEM_ID,
+      attributes: undefined,
+      lookupLocalCdb64: noCdb64,
+      getRootArweaveLocation: stableRoots([]),
+      lookupRemote: verified(remoteAnswer(), async () => true).lookupRemote,
+    });
+
+    assert.equal(result?.source, 'peer-verified');
+    assert.equal(result?.offsets.rootArweaveStartOffset, undefined);
+    assert.equal(result?.offsets.rootArweaveDataSize, undefined);
+    assert.equal(result?.offsets.itemArweaveStartOffset, undefined);
+    assert.equal(result?.offsets.dataArweaveStartOffset, undefined);
+  });
+
+  const unusable: [string, RootTxLookupResult][] = [
+    ['a root only', { rootTxId: ROOT_TX_ID }],
+    [
+      'a GraphQL-shaped answer (root and path, no offsets)',
+      { rootTxId: ROOT_TX_ID, path: [ROOT_TX_ID] },
+    ],
+    ['the item as its own root', remoteAnswer({ rootTxId: ITEM_ID })],
+    ['an invalid root ID', remoteAnswer({ rootTxId: 'not-an-id' })],
+    ['a negative item offset', remoteAnswer({ rootOffset: -1 })],
+    ['a fractional offset', remoteAnswer({ rootDataOffset: 20788.5 })],
+    [
+      'a payload offset before the item offset',
+      remoteAnswer({ rootDataOffset: 19000 }),
+    ],
+    [
+      'a payload offset equal to the item offset',
+      remoteAnswer({ rootDataOffset: 19512 }),
+    ],
+    [
+      'a payload offset past the end of the item',
+      remoteAnswer({ size: 1000, dataSize: undefined }),
+    ],
+    [
+      'a payload size that disagrees with the item size',
+      remoteAnswer({ dataSize: 18 }),
+    ],
+    [
+      'no size to bound the header read',
+      remoteAnswer({ size: undefined, dataSize: undefined }),
+    ],
+    [
+      'a path that does not start at the root',
+      remoteAnswer({ path: [PARENT_ID] }),
+    ],
+    [
+      'a path that names the item',
+      remoteAnswer({ path: [ROOT_TX_ID, ITEM_ID] }),
+    ],
+  ];
+  for (const [name, answer] of unusable) {
+    it(`is a miss, without a confirmation read, for ${name}`, async () => {
+      const remote = verified(answer, async () => true);
+      const result = await resolveRootTxOffsets({
+        id: ITEM_ID,
+        attributes: undefined,
+        lookupLocalCdb64: noCdb64,
+        getRootArweaveLocation: stableRoots([ROOT_TX_ID]),
+        lookupRemote: remote.lookupRemote,
+      });
+      assert.equal(result, undefined);
+      assert.equal(remote.confirmCalls.length, 0);
+    });
+  }
+
+  it('accepts an empty payload (payload offset at the end of the item)', () => {
+    const checked = validateRemoteRootTxOffsets(
+      ITEM_ID,
+      remoteAnswer({ size: 1276, dataSize: 0 }),
+    );
+    assert.equal(checked?.boundDataSize, 0);
+  });
+
+  it('passes on a nested path that starts at the root', async () => {
+    const result = await resolveRootTxOffsets({
+      id: ITEM_ID,
+      attributes: undefined,
+      lookupLocalCdb64: noCdb64,
+      lookupRemote: verified(
+        remoteAnswer({ path: [ROOT_TX_ID, PARENT_ID] }),
+        async () => true,
+      ).lookupRemote,
+    });
+    assert.deepEqual(result?.offsets.path, [ROOT_TX_ID, PARENT_ID]);
+  });
+
+  it('is a miss when the location is not confirmed', async () => {
+    const remote = verified(remoteAnswer(), async () => false);
+    const result = await resolveRootTxOffsets({
+      id: ITEM_ID,
+      attributes: undefined,
+      lookupLocalCdb64: noCdb64,
+      getRootArweaveLocation: stableRoots([ROOT_TX_ID]),
+      lookupRemote: remote.lookupRemote,
+    });
+    assert.equal(result, undefined);
+    assert.equal(remote.confirmCalls.length, 1);
+  });
+
+  it('is a miss when the confirmation read throws or times out', async () => {
+    for (const error of [
+      new Error('read failed'),
+      new DOMException('The operation timed out.', 'TimeoutError'),
+    ]) {
+      const remote = verified(remoteAnswer(), async () => {
+        throw error;
+      });
+      const result = await resolveRootTxOffsets({
+        id: ITEM_ID,
+        attributes: undefined,
+        lookupLocalCdb64: noCdb64,
+        getRootArweaveLocation: stableRoots([ROOT_TX_ID]),
+        lookupRemote: remote.lookupRemote,
+      });
+      assert.equal(result, undefined);
+    }
+  });
+
+  it('is a miss when the remote lookup throws', async () => {
+    const remote = verified(
+      async () => {
+        throw new Error('peer down');
+      },
+      async () => true,
+    );
+    const result = await resolveRootTxOffsets({
+      id: ITEM_ID,
+      attributes: undefined,
+      lookupLocalCdb64: noCdb64,
+      getRootArweaveLocation: stableRoots([ROOT_TX_ID]),
+      lookupRemote: remote.lookupRemote,
+    });
+    assert.equal(result, undefined);
+    assert.equal(remote.confirmCalls.length, 0);
+  });
+
+  it('is a miss when the guarded lookup itself throws', async () => {
+    const result = await resolveRootTxOffsets({
+      id: ITEM_ID,
+      attributes: undefined,
+      lookupLocalCdb64: noCdb64,
+      getRootArweaveLocation: stableRoots([ROOT_TX_ID]),
+      lookupRemote: async () => {
+        throw new Error('boom');
+      },
+    });
+    assert.equal(result, undefined);
+  });
+
+  it('tells onConfirmed only about confirmed locations, and survives it throwing', async () => {
+    const seen: unknown[] = [];
+    for (const confirmed of [false, true]) {
+      const result = await verifyRemoteRootTxOffsets({
+        id: ITEM_ID,
+        lookupRemote: async () => remoteAnswer(),
+        confirmLocation: async () => confirmed,
+        onConfirmed: (location) => {
+          seen.push(location.rootOffset);
+          throw new Error('store down');
+        },
+      });
+      assert.equal(result !== undefined, confirmed);
+    }
+    assert.deepEqual(seen, [19512]);
+  });
 });

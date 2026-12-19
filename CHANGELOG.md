@@ -41,6 +41,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   per `Bundler-App-Name`, under the live filter or one given with
   `--filter`. Rerunning a range resumes it. See `docs/cli.md`.
 
+- `GET /ar-io/offsets/:id` can answer an item nothing on the node places
+  from a remote root TX source (`peers`, `turbo` or `cdb-remote` in
+  `ROOT_TX_LOOKUP_ORDER`), after confirming the location by reading the
+  item's header from Arweave chunks, so gateway cores no longer answer 404
+  for items their indexer unbundled minutes ago. Opt in with
+  `OFFSETS_REMOTE_LOOKUP_ENABLED=true`; requests that came through another
+  gateway (`X-AR-IO-Hops` >= 1, which the `peers` source now sends) never
+  trigger it. Misses are negative-cached
+  (`OFFSETS_REMOTE_NEGATIVE_CACHE_TTL_MS`), concurrent lookups for one ID
+  share one, and at most `OFFSETS_REMOTE_LOOKUP_MAX_CONCURRENCY` run at once
+  (others are a 404). Such answers are counted as `peer-verified` in
+  `offsets_lookup_total`.
+
 ### Changed
 
 ### Fixed

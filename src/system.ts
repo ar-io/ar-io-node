@@ -35,6 +35,13 @@ import { SamplingContiguousDataSource } from './data/sampling-contiguous-data-so
 import { SequentialDataSource } from './data/sequential-data-source.js';
 import { TxChunksDataSource } from './data/tx-chunks-data-source.js';
 import { RootParentDataSource } from './data/root-parent-data-source.js';
+import { verifyRemoteRootTxOffsets } from './routes/ar-io-offsets-builder.js';
+import {
+  confirmedLocationAttributes,
+  hasRootOffsets,
+  REMOTE_OFFSETS_SOURCES,
+  RemoteOffsetsLookup,
+} from './routes/ar-io-offsets-remote.js';
 import { Ans104OffsetSource } from './data/ans104-offset-source.js';
 import { TxMetadataResolver } from './data/tx-metadata-resolver.js';
 import { CompositeTxBoundarySource } from './data/composite-tx-boundary-source.js';
@@ -1565,6 +1572,49 @@ const txChunksOffsetAwareSource = new RootParentDataSource({
   ans104OffsetSource: ans104ChunksOffsetSource,
   fallbackToLegacyTraversal: config.ENABLE_DATA_ITEM_ROOT_TX_SEARCH,
   allowPassthroughWithoutOffsets: config.ENABLE_PASSTHROUGH_WITHOUT_OFFSETS,
+});
+
+/**
+ * The remote fallback of `GET /ar-io/offsets/:id` (OFFSETS_REMOTE_LOOKUP_*):
+ * asks only the remote root TX sources that can carry complete offsets, then
+ * confirms the location by reading the item's header from Arweave chunks
+ * (which also proves the root is an L1 transaction holding those bytes)
+ * before it may be answered, and caches a confirmed location in data
+ * attributes exactly as the data path does after its own confirmation.
+ */
+export const offsetsRemoteLookup = new RemoteOffsetsLookup({
+  enabled: config.OFFSETS_REMOTE_LOOKUP_ENABLED,
+  maxConcurrency: config.OFFSETS_REMOTE_LOOKUP_MAX_CONCURRENCY,
+  negativeCacheTtlMs: config.OFFSETS_REMOTE_NEGATIVE_CACHE_TTL_MS,
+  onOutcome: (outcome) => metrics.offsetsRemoteLookupTotal.inc({ outcome }),
+  resolve: (id) =>
+    verifyRemoteRootTxOffsets({
+      id,
+      lookupRemote: () =>
+        rootTxIndex.getRootTx(id, {
+          sources: REMOTE_OFFSETS_SOURCES,
+          accept: hasRootOffsets,
+        }),
+      confirmLocation: (location) =>
+        txChunksOffsetAwareSource.confirmDataItemLocation({
+          ...location,
+          signal: AbortSignal.timeout(config.OFFSETS_REMOTE_CONFIRM_TIMEOUT_MS),
+          source: 'offsets_remote',
+        }),
+      onConfirmed: async (location) => {
+        try {
+          await dataAttributesStore.setDataAttributes(
+            id,
+            confirmedLocationAttributes(location),
+          );
+        } catch (error: any) {
+          log.warn('Failed to store attributes (offsets remote lookup)', {
+            id,
+            error: error.message,
+          });
+        }
+      },
+    }),
 });
 
 const s3DataSource =

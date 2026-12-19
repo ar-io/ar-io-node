@@ -769,6 +769,40 @@ export const PEERS_ROOT_TX_RATE_LIMIT_INTERVAL = env.varOrDefault(
   'minute',
 ) as 'second' | 'minute' | 'hour' | 'day';
 
+// `GET /ar-io/offsets/:id` fallback to remote root TX sources. When nothing on
+// this node places an ID (local index, local CDB64, stable L1 check), the
+// route may ask the remote sources in ROOT_TX_LOOKUP_ORDER that can carry
+// complete offsets (`peers`, `turbo`, `cdb-remote`; never `graphql`,
+// `gateways` or `hyperbeam`) and answers only once it has confirmed the
+// location by reading the item's header from Arweave chunks. Off by default:
+// the endpoint otherwise never makes a network request, and the default
+// lookup order includes `cdb-remote`. Requests that arrived through another
+// gateway (`X-AR-IO-Hops` >= 1) never trigger it.
+export const OFFSETS_REMOTE_LOOKUP_ENABLED =
+  env.varOrDefault('OFFSETS_REMOTE_LOOKUP_ENABLED', 'false') === 'true';
+
+// Remote offsets lookups (lookup + header confirmation) in flight at once.
+// When all are busy, a request for another ID is answered 404 at once rather
+// than queued.
+export const OFFSETS_REMOTE_LOOKUP_MAX_CONCURRENCY = +env.varOrDefault(
+  'OFFSETS_REMOTE_LOOKUP_MAX_CONCURRENCY',
+  '8',
+);
+
+// How long an ID no remote source placed (or whose location was not
+// confirmed) is answered 404 without asking again.
+export const OFFSETS_REMOTE_NEGATIVE_CACHE_TTL_MS = +env.varOrDefault(
+  'OFFSETS_REMOTE_NEGATIVE_CACHE_TTL_MS',
+  '30000',
+);
+
+// Deadline for confirming a remote location by its header; past it the
+// location is unconfirmed and the request is a 404.
+export const OFFSETS_REMOTE_CONFIRM_TIMEOUT_MS = +env.varOrDefault(
+  'OFFSETS_REMOTE_CONFIRM_TIMEOUT_MS',
+  '10000',
+);
+
 // Chain-anchored chunk metadata source (offset → tx + data_root via
 // reference-peer `/chunk/{offset}/data` headers, cross-checked against
 // the chain). Fast-path replacement for the log₂(height) block binary

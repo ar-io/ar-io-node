@@ -1840,8 +1840,14 @@ export const x402PaymentSettledUsdcCounter = new promClient.Counter({
 // lookup's probes.
 export const offsetsLookupTotal = new promClient.Counter({
   name: 'offsets_lookup_total',
-  help: 'GET /ar-io/offsets/:id answers by source (db, cdb64, l1 for a stable L1 transaction, or none for a 404)',
+  help: 'GET /ar-io/offsets/:id answers by source (db, cdb64, l1 for a stable L1 transaction, peer-verified for a remote location confirmed by its header, or none for a 404)',
   labelNames: ['source'] as const,
+});
+
+export const offsetsRemoteLookupTotal = new promClient.Counter({
+  name: 'offsets_remote_lookup_total',
+  help: 'Remote lookups attempted by GET /ar-io/offsets/:id when nothing local placed the ID (OFFSETS_REMOTE_LOOKUP_ENABLED), by outcome: found (confirmed), not_found (no remote location, or not confirmed), error, negative_cached, coalesced (joined an in-flight lookup) or saturated (OFFSETS_REMOTE_LOOKUP_MAX_CONCURRENCY reached; 404 without asking)',
+  labelNames: ['outcome'] as const,
 });
 
 export const rootTxLookupTotal = new promClient.Counter({
