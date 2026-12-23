@@ -94,12 +94,18 @@ export function buildRootTxOffsets(
   };
 }
 
-/** Which lookup answered an offsets request. */
-export type RootTxOffsetsSource = 'db' | 'cdb64' | 'l1';
+/**
+ * Which lookup answered an offsets request. `peer-verified` is a location this
+ * node found in the bundle index of a root that a peer's `/ar-io/offsets`
+ * named, and authenticated by the item's
+ * signature over its full contents.
+ */
+export type RootTxOffsetsSource = 'db' | 'cdb64' | 'l1' | 'peer-verified';
 
 /**
- * Answers `GET /ar-io/offsets/:id` from this node's own data, never from the
- * network.
+ * Answers `GET /ar-io/offsets/:id` from this node's own data, and, only when
+ * that places nothing and `lookupRemote` is given, from the bundle index of a
+ * root a remote source named (source `peer-verified`).
  *
  * The local index is asked first, exactly as before. When it can't place the
  * item, or places it without offsets, installed CDB64 indexes (such as bands
@@ -125,6 +131,7 @@ export async function resolveRootTxOffsets({
   attributes,
   lookupLocalCdb64,
   getRootArweaveLocation,
+  lookupRemote,
 }: {
   /** The requested ID; required for the Arweave offsets and L1 answers. */
   id?: string;
@@ -137,6 +144,18 @@ export async function resolveRootTxOffsets({
   getRootArweaveLocation?: (
     txId: string,
   ) => Promise<RootArweaveLocation | undefined>;
+  /**
+   * Asked only when nothing local places the ID (the local index, local
+   * CDB64 indexes and, given `getRootArweaveLocation`, the stable L1 check
+   * all miss). It must return only a location found in the root bundle's
+   * own index and authenticated by the item's signature (see
+   * `locateFromRemoteHint`, `VerifiedItemLocator`); a remote source's answer
+   * is at most a hint naming the root. The location is checked again
+   * ({@link isIndexedRemoteLocation}) and answered with source
+   * `peer-verified`. A lookup that throws is a miss. When omitted, nothing
+   * but this node's own data is asked.
+   */
+  lookupRemote?: () => Promise<IndexedRemoteLocation | undefined>;
 }): Promise<
   { offsets: RootTxOffsetsResponse; source: RootTxOffsetsSource } | undefined
 > {
@@ -144,8 +163,14 @@ export async function resolveRootTxOffsets({
     attributes,
     lookupLocalCdb64,
   });
-  if (id === undefined || getRootArweaveLocation === undefined) {
+  if (id === undefined) {
     return resolved;
+  }
+  if (getRootArweaveLocation === undefined) {
+    if (resolved !== undefined) {
+      return resolved;
+    }
+    return resolveRemoteRootTxOffsets({ id, lookupRemote });
   }
 
   if (resolved !== undefined) {
@@ -191,12 +216,17 @@ export async function resolveRootTxOffsets({
   // without item offsets, the shape root TX indexes already use for an L1
   // root, so a consuming peer passes it through instead of reading an item
   // header at offset 0.
-  if (rootArweaveCandidate(id, attributes ?? EMPTY_ATTRIBUTES) !== id) {
-    return undefined;
-  }
-  const location = await getRootArweaveLocation(id);
+  const location =
+    rootArweaveCandidate(id, attributes ?? EMPTY_ATTRIBUTES) === id
+      ? await getRootArweaveLocation(id)
+      : undefined;
   if (location === undefined) {
-    return undefined;
+    // Nothing on this node places the ID: last, a confirmed remote location.
+    return resolveRemoteRootTxOffsets({
+      id,
+      lookupRemote,
+      getRootArweaveLocation,
+    });
   }
   return {
     offsets: {
@@ -210,6 +240,126 @@ export async function resolveRootTxOffsets({
     },
     source: 'l1',
   };
+}
+
+/**
+ * The remote step of {@link resolveRootTxOffsets}: a location `lookupRemote`
+ * placed from the root bundle's own index, re-checked
+ * ({@link isIndexedRemoteLocation}), plus the root's absolute Arweave offsets
+ * when `getRootArweaveLocation` knows the root, exactly as for a CDB64
+ * answer. Every field comes from the index walk; nothing a remote source
+ * claimed is passed on.
+ */
+async function resolveRemoteRootTxOffsets({
+  id,
+  lookupRemote,
+  getRootArweaveLocation,
+}: {
+  id: string;
+  lookupRemote?: () => Promise<IndexedRemoteLocation | undefined>;
+  getRootArweaveLocation?: (
+    txId: string,
+  ) => Promise<RootArweaveLocation | undefined>;
+}): Promise<
+  { offsets: RootTxOffsetsResponse; source: RootTxOffsetsSource } | undefined
+> {
+  if (lookupRemote === undefined) {
+    return undefined;
+  }
+  let located: IndexedRemoteLocation | undefined;
+  try {
+    located = await lookupRemote();
+  } catch {
+    return undefined;
+  }
+  if (!isIndexedRemoteLocation(id, located)) {
+    return undefined;
+  }
+  const offsets: RootTxOffsetsResponse = {
+    rootTxId: located.rootTxId,
+    path: located.path === undefined ? undefined : [...located.path],
+    rootOffset: located.rootOffset,
+    rootDataOffset: located.rootDataOffset,
+    size: located.size,
+    dataSize: located.dataSize,
+  };
+  const location = await getRootArweaveLocation?.(located.rootTxId);
+  if (location !== undefined) {
+    // Never vouch for absolute offsets past the end of the root.
+    if (located.rootOffset + located.size > location.dataSize) {
+      return undefined;
+    }
+    offsets.rootArweaveStartOffset = location.startOffset;
+    offsets.rootArweaveDataSize = location.dataSize;
+    offsets.itemArweaveStartOffset = location.startOffset + located.rootOffset;
+    offsets.dataArweaveStartOffset =
+      location.startOffset + located.rootDataOffset;
+  }
+  return { offsets, source: 'peer-verified' };
+}
+
+/**
+ * A location for an ID that a remote source only hinted at: the root it
+ * named, with the offsets, sizes and bundle path computed by this node from
+ * that root's own bundle index.
+ */
+export interface IndexedRemoteLocation {
+  rootTxId: string;
+  /**
+   * `[rootTxId]` for an item in the root bundle's own table; omitted for a
+   * nested item, whose intermediate bundle IDs are not authenticated.
+   */
+  path?: string[];
+  rootOffset: number;
+  rootDataOffset: number;
+  /** Total item size (header + payload), from the bundle index. */
+  size: number;
+  /** Payload size: item size minus header size. */
+  dataSize: number;
+}
+
+const isOffset = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+
+/**
+ * Whether `value` is a 43-character base64url ID in its canonical form: it
+ * decodes to 32 bytes that encode back to the same string. Rejects aliases
+ * whose last character carries non-zero padding bits.
+ */
+export function isCanonicalId(value: unknown): value is string {
+  if (typeof value !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(value)) {
+    return false;
+  }
+  const bytes = Buffer.from(value, 'base64url');
+  return bytes.length === 32 && bytes.toString('base64url') === value;
+}
+
+/**
+ * Structural checks on an {@link IndexedRemoteLocation} before it is
+ * answered: a canonical root other than `id`; safe non-negative integer
+ * offsets with a non-empty header between them; `size` the header plus
+ * `dataSize`; a path, when present, exactly `[rootTxId]`.
+ */
+export function isIndexedRemoteLocation(
+  id: string,
+  value: IndexedRemoteLocation | undefined,
+): value is IndexedRemoteLocation {
+  if (value === undefined || value === null || typeof value !== 'object') {
+    return false;
+  }
+  const { rootTxId, path, rootOffset, rootDataOffset, size, dataSize } = value;
+  return (
+    isCanonicalId(rootTxId) &&
+    rootTxId !== id &&
+    isOffset(rootOffset) &&
+    isOffset(rootDataOffset) &&
+    rootDataOffset > rootOffset &&
+    isOffset(size) &&
+    isOffset(dataSize) &&
+    size === rootDataOffset - rootOffset + dataSize &&
+    (path === undefined ||
+      (Array.isArray(path) && path.length === 1 && path[0] === rootTxId))
+  );
 }
 
 /**
@@ -296,4 +446,27 @@ export function sendRootTxOffsets(
     ),
   );
   res.status(200).send(body);
+}
+
+/**
+ * Sends the offsets route's 404.
+ *
+ * With `noStore` it is `Cache-Control: no-store`: the route sends that for
+ * every 404 whose answer depends on the remote step (it was offered and
+ * missed, which can be transient, or it was withheld because the request
+ * carried `X-AR-IO-Hops`), so no shared cache keeps serving it, to this or
+ * any other caller. Otherwise it is cached for `maxAgeSeconds` with
+ * `must-revalidate`, as before. No `Vary` is sent: nothing a cache may store
+ * depends on the hop count.
+ */
+export function sendRootTxOffsetsNotFound(
+  res: Response,
+  maxAgeSeconds: number,
+  noStore: boolean,
+): void {
+  res.setHeader(
+    'Cache-Control',
+    noStore ? 'no-store' : `public, max-age=${maxAgeSeconds}, must-revalidate`,
+  );
+  res.status(404).send('Offsets not found');
 }

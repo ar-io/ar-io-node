@@ -1615,6 +1615,9 @@ const breakerSourceNames = [
   'get-transaction-attributes',
   'graphql-root-tx-index',
   'hyperbeam-root-tx-index',
+  // The offsets route's hint lookup (OFFSETS_REMOTE_LOOKUP_ENABLED), kept
+  // apart from the data path's peers-root-tx-index.
+  'offsets-hint-peers-root-tx-index',
   'peers-root-tx-index',
   'turbo-root-tx-index',
   'turbo_dynamodb',
@@ -1840,8 +1843,14 @@ export const x402PaymentSettledUsdcCounter = new promClient.Counter({
 // lookup's probes.
 export const offsetsLookupTotal = new promClient.Counter({
   name: 'offsets_lookup_total',
-  help: 'GET /ar-io/offsets/:id answers by source (db, cdb64, l1 for a stable L1 transaction, or none for a 404)',
+  help: 'GET /ar-io/offsets/:id answers by source (db, cdb64, l1 for a stable L1 transaction, peer-verified for a location computed from the bundle index of a root a remote source named, or none for a 404)',
   labelNames: ['source'] as const,
+});
+
+export const offsetsRemoteLookupTotal = new promClient.Counter({
+  name: 'offsets_remote_lookup_total',
+  help: 'Remote lookups by GET /ar-io/offsets/:id for an ID nothing local placed (OFFSETS_REMOTE_LOOKUP_ENABLED), by outcome: found (found in the named root\'s bundle index and authenticated by its signature), cache_hit, no_hint, invalid_hint, not_found (no entry in the root\'s index authenticates), decoy_skipped (an index entry naming the ID that failed authentication; counted per entry), too_large (OFFSETS_REMOTE_VERIFY_MAX_BYTES), unverifiable (unsupported signature type), invalid_index (a bundle table out of bounds), walk_limit, conflict (another root than the local one), mismatch (the hint\'s offsets or sizes disagree with the index; a red flag, logged at warn), error, timeout (OFFSETS_REMOTE_LOOKUP_TIMEOUT_MS), aborted (every client went away), negative_cached, coalesced (joined an in-flight lookup), saturated (OFFSETS_REMOTE_LOOKUP_MAX_CONCURRENCY) or rate_limited (OFFSETS_REMOTE_LOOKUP_RATE_PER_MINUTE)',
+  labelNames: ['outcome'] as const,
 });
 
 export const rootTxLookupTotal = new promClient.Counter({

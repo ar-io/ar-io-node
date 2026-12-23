@@ -15,7 +15,7 @@ import { release } from '../version.js';
 import { db, signatureStore, ownerStore } from '../system.js';
 import log from '../log.js';
 import { ParquetExporter } from '../workers/parquet-exporter.js';
-import { DATA_PATH_REGEX } from '../constants.js';
+import { DATA_PATH_REGEX, headerNames } from '../constants.js';
 import { isEmptyString } from '../lib/string.js';
 import { isValidDataId, sanityCheckTx } from '../lib/validation.js';
 import { fromB64Url, toB64Url } from '../lib/encoding.js';
@@ -28,6 +28,7 @@ import {
 import {
   resolveRootTxOffsets,
   sendRootTxOffsets,
+  sendRootTxOffsetsNotFound,
 } from './ar-io-offsets-builder.js';
 import { validateOptimisticTxBatch } from './optimistic-tx-validation.js';
 import { evaluateDataItemQueueAdmission } from './data-item-queue-admission.js';
@@ -39,6 +40,10 @@ import {
   indexesToAdvertise,
 } from './upstream-published-indexes.js';
 import { buildGatewayPeers, buildSelfEntry } from './ar-io-peers-builder.js';
+import {
+  offsetsNotFoundNoStore,
+  offsetsRequestHops,
+} from './ar-io-offsets-remote.js';
 
 const arweave = Arweave.init({});
 
@@ -286,11 +291,22 @@ arIoRouter.get('/ar-io/info', arIoInfoHandler);
  * route emits the same offsets in `X-AR-IO-Root-*` headers, but only as a side
  * effect of a *successful data retrieval* — on a cache miss it drags the peer
  * through its entire `ON_DEMAND_RETRIEVAL_ORDER` cascade (trusted gateways,
- * chunks, ANS-104 offset scanning) before answering. This endpoint never reads
- * contiguous data and never makes a network request: it asks the local index,
- * then CDB64 indexes on local disk (such as bands installed by Index Sharing).
- * A hit costs one SQLite read; a miss costs that plus a read or two per local
- * CDB64 source.
+ * chunks, ANS-104 offset scanning) before answering. By default this endpoint
+ * never reads contiguous data and never makes a network request: it asks the
+ * local index, then CDB64 indexes on local disk (such as bands installed by
+ * Index Sharing). A hit costs one SQLite read; a miss costs that plus a read
+ * or two per local CDB64 source.
+ *
+ * With `OFFSETS_REMOTE_LOOKUP_ENABLED`, an ID nothing local places is then
+ * looked up in this node's peers (`PEERS_ROOT_TX_URLS`) for a hint
+ * naming its root, and answered (source `peer-verified`) only with a
+ * location this node finds in that root's own bundle index, read from
+ * Arweave chunks, and authenticates by the item's signature over its full
+ * contents; a hint whose claims disagree with the index is a 404, sent
+ * `no-store` like every 404 the remote step was offered for. That step is skipped for requests carrying `X-AR-IO-Hops`
+ * >= 1, is rate limited, negative-cached, coalesced per ID, capped
+ * (`OFFSETS_REMOTE_LOOKUP_MAX_CONCURRENCY`) and bounded by one deadline; a
+ * rate-limited or saturated request is a 404 at once.
  *
  * When the root is a stable transaction with a recorded offset, the answer also
  * carries its absolute Arweave offsets (`rootArweaveStartOffset`,
@@ -316,13 +332,34 @@ arIoRouter.get('/ar-io/offsets/:id', async (req: Request, res: Response) => {
     return;
   }
 
+  const clientGone = new AbortController();
+  res.on('close', () => {
+    if (!res.writableEnded) {
+      clientGone.abort();
+    }
+  });
+
   try {
+    const attributes = await system.dataAttributesStore.getDataAttributes(id);
+    // Only for a request no other gateway forwarded (hops 0 or absent): a
+    // peer asking us never makes us ask the network. Aborted when the client
+    // goes away, so a lookup nobody waits for any more is abandoned.
+    const hops = offsetsRequestHops(
+      req.headers[headerNames.hops.toLowerCase()],
+    );
+    const lookupRemote = system.offsetsRemoteLookup.forRequest(
+      id,
+      hops,
+      clientGone.signal,
+      attributes?.rootTransactionId,
+    );
     const resolved = await resolveRootTxOffsets({
       id,
-      attributes: await system.dataAttributesStore.getDataAttributes(id),
+      attributes,
       lookupLocalCdb64: () => system.lookupLocalCdb64RootTx(id),
       getRootArweaveLocation: (txId) =>
         system.rootArweaveLocationSource.getRootArweaveLocation(txId),
+      lookupRemote,
     });
 
     if (resolved === undefined) {
@@ -331,11 +368,19 @@ arIoRouter.get('/ar-io/offsets/:id', async (req: Request, res: Response) => {
       // transaction. Kept revalidatable — the answer changes once the
       // containing bundle is unbundled and indexed, or a band covering it is
       // installed.
-      res.setHeader(
-        'Cache-Control',
-        `public, max-age=${config.CACHE_NOT_FOUND_MAX_AGE}, must-revalidate`,
+      // A 404 is not stored when the remote step was offered (its miss can
+      // be transient) or withheld only because of X-AR-IO-Hops (a hop-0
+      // caller could get an answer), so no cache serves it to anyone else.
+      // That is the only response that differs by hop count, so no Vary.
+      sendRootTxOffsetsNotFound(
+        res,
+        config.CACHE_NOT_FOUND_MAX_AGE,
+        offsetsNotFoundNoStore({
+          remoteOffered: lookupRemote !== undefined,
+          remoteEnabled: system.offsetsRemoteLookup.isEnabled,
+          hops,
+        }),
       );
-      res.status(404).send('Offsets not found');
       return;
     }
 

@@ -35,6 +35,11 @@ import { SamplingContiguousDataSource } from './data/sampling-contiguous-data-so
 import { SequentialDataSource } from './data/sequential-data-source.js';
 import { TxChunksDataSource } from './data/tx-chunks-data-source.js';
 import { RootParentDataSource } from './data/root-parent-data-source.js';
+import {
+  locateFromRemoteHint,
+  RemoteOffsetsLookup,
+} from './routes/ar-io-offsets-remote.js';
+import { VerifiedItemLocator } from './data/verified-item-locator.js';
 import { Ans104OffsetSource } from './data/ans104-offset-source.js';
 import { TxMetadataResolver } from './data/tx-metadata-resolver.js';
 import { CompositeTxBoundarySource } from './data/composite-tx-boundary-source.js';
@@ -1565,6 +1570,135 @@ const txChunksOffsetAwareSource = new RootParentDataSource({
   ans104OffsetSource: ans104ChunksOffsetSource,
   fallbackToLegacyTraversal: config.ENABLE_DATA_ITEM_ROOT_TX_SEARCH,
   allowPassthroughWithoutOffsets: config.ENABLE_PASSTHROUGH_WITHOUT_OFFSETS,
+});
+
+/**
+ * The remote fallback of `GET /ar-io/offsets/:id` (OFFSETS_REMOTE_LOOKUP_*):
+ * asks only its own `peers` root TX source for a hint naming the item's root, then finds the item in that root's own bundle index and
+ * authenticates it by its signature over the full item, everything read from
+ * Arweave chunks (which also proves the root is an L1 transaction holding
+ * those bytes). The root's data size bounds the walk: from this node's index
+ * for a stable root, else from the chain. Nothing is written to data
+ * attributes.
+ */
+const offsetsRemoteLocator = new VerifiedItemLocator({
+  log,
+  // Chunk reads for verification never rebroadcast: the chunk source here
+  // is the unwrapped one (no CHUNK_REBROADCAST_SOURCES side effect). It still
+  // shares the chunk request limit (CHUNK_REQUEST_CONCURRENCY) and the
+  // trusted node with ordinary retrievals. Built only when the feature is
+  // enabled; never read otherwise.
+  dataSource: config.OFFSETS_REMOTE_LOOKUP_ENABLED
+    ? new TxChunksDataSource({
+        log,
+        chainSource: arweaveClient,
+        chunkSource: fullChunkSource,
+        concurrencyLimit: chunkRequestLimit,
+        firstDataTimeoutMs: config.CHUNK_FIRST_DATA_TIMEOUT_MS,
+        txGeometrySource: config.TX_CHUNKS_GEOMETRY_DB_ENABLED ? db : undefined,
+        geometryCacheSize: config.TX_CHUNKS_GEOMETRY_CACHE_SIZE,
+      })
+    : baseTxChunksDataSource,
+  verifyMaxBytes: config.OFFSETS_REMOTE_VERIFY_MAX_BYTES,
+  onDecoySkipped: () =>
+    metrics.offsetsRemoteLookupTotal.inc({ outcome: 'decoy_skipped' }),
+});
+
+const offsetsRootDataSize = async (
+  rootTxId: string,
+  signal: AbortSignal,
+): Promise<number> => {
+  const location =
+    await rootArweaveLocationSource.getRootArweaveLocation(rootTxId);
+  if (location !== undefined) {
+    return location.dataSize;
+  }
+  return (await arweaveClient.getTxOffset(rootTxId, signal)).size;
+};
+
+/**
+ * The root TX lookup the offsets route's hints use: `peers` only (the one
+ * valid OFFSETS_REMOTE_LOOKUP_SOURCES value), as a PeersRootTxIndex separate
+ * from the data path's, with its own per-peer token buckets, cache and
+ * circuit breaker (metric label `offsets-hint-peers-root-tx-index`), so hints
+ * never spend the data path's peer tokens or flip its breaker state. Peers
+ * honour the lookup's abort signal. Built only when the feature is enabled
+ * and `peers` is configured, so nothing changes while it is off.
+ */
+// The hint index's own peer offsets cache; a hint the locator rejects is
+// evicted from it, so the next attempt asks the peer again.
+const offsetsHintPeerCache = new LRUCache<string, CachedPeerOffsets>({
+  max: config.ROOT_TX_CACHE_MAX_SIZE,
+  ttl: config.ROOT_TX_CACHE_TTL_MS,
+});
+
+const offsetsHintRootTxIndex: CompositeRootTxIndex | undefined =
+  config.OFFSETS_REMOTE_LOOKUP_ENABLED &&
+  config.ROOT_TX_LOOKUP_ORDER.some((s) => s.toLowerCase() === 'peers') &&
+  Object.keys(config.PEERS_ROOT_TX_URLS).length > 0
+    ? new CompositeRootTxIndex({
+        log,
+        breakerNamePrefix: 'offsets-hint-',
+        indexes: [
+          new PeersRootTxIndex({
+            log,
+            peerUrls: config.PEERS_ROOT_TX_URLS,
+            requestTimeoutMs: config.PEERS_ROOT_TX_REQUEST_TIMEOUT_MS,
+            rateLimitBurstSize: config.PEERS_ROOT_TX_RATE_LIMIT_BURST_SIZE,
+            rateLimitTokensPerInterval:
+              config.PEERS_ROOT_TX_RATE_LIMIT_TOKENS_PER_INTERVAL,
+            rateLimitInterval: config.PEERS_ROOT_TX_RATE_LIMIT_INTERVAL,
+            cache: offsetsHintPeerCache,
+          }),
+        ],
+      })
+    : undefined;
+if (
+  config.OFFSETS_REMOTE_LOOKUP_ENABLED &&
+  offsetsHintRootTxIndex === undefined
+) {
+  log.warn(
+    'OFFSETS_REMOTE_LOOKUP_ENABLED but `peers` is not configured (ROOT_TX_LOOKUP_ORDER, PEERS_ROOT_TX_URLS); the remote offsets lookup finds no hints',
+  );
+}
+
+export const offsetsRemoteLookup = new RemoteOffsetsLookup({
+  enabled: config.OFFSETS_REMOTE_LOOKUP_ENABLED,
+  maxConcurrency: config.OFFSETS_REMOTE_LOOKUP_MAX_CONCURRENCY,
+  negativeCacheTtlMs: config.OFFSETS_REMOTE_NEGATIVE_CACHE_TTL_MS,
+  timeoutMs: config.OFFSETS_REMOTE_LOOKUP_TIMEOUT_MS,
+  ratePerMinute: config.OFFSETS_REMOTE_LOOKUP_RATE_PER_MINUTE,
+  onOutcome: (outcome) => metrics.offsetsRemoteLookupTotal.inc({ outcome }),
+  resolve: (id, signal) =>
+    locateFromRemoteHint({
+      id,
+      signal,
+      log,
+      lookupHint: async (hintSignal) =>
+        offsetsHintRootTxIndex?.getRootTx(id, {
+          sources: config.OFFSETS_REMOTE_LOOKUP_SOURCES,
+          accept: (result) => result.rootTxId !== id,
+          signal: hintSignal,
+        }),
+      onHintRejected: () => {
+        offsetsHintPeerCache.delete(id);
+      },
+      locate: async ({
+        id: itemId,
+        rootTxId,
+        targetDataOffset,
+        targetItemOffset,
+        signal: s,
+      }) =>
+        offsetsRemoteLocator.locate({
+          id: itemId,
+          rootTxId,
+          rootDataSize: await offsetsRootDataSize(rootTxId, s),
+          targetDataOffset,
+          targetItemOffset,
+          signal: s,
+        }),
+    }),
 });
 
 const s3DataSource =

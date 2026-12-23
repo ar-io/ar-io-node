@@ -41,6 +41,33 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   per `Bundler-App-Name`, under the live filter or one given with
   `--filter`. Rerunning a range resumes it. See `docs/cli.md`.
 
+- `GET /ar-io/offsets/:id` can answer an item nothing on the node places
+  when a peer (`PEERS_ROOT_TX_URLS`; `OFFSETS_REMOTE_LOOKUP_SOURCES`
+  supports only `peers`) names its root: the item is found in that bundle's own index,
+  read from Arweave chunks, and answered only once its ANS-104 signature
+  verifies over its full contents (up to `OFFSETS_REMOTE_VERIFY_MAX_BYTES`),
+  so gateway cores no longer answer 404 for items their indexer unbundled
+  minutes ago. A hint whose offsets disagree with the index is a 404.
+  While enabled, a 404 that depends on the remote lookup (tried and missed,
+  or withheld because the request carried `X-AR-IO-Hops` >= 1) is sent
+  `no-store`; no response varies on `X-AR-IO-Hops`. Verification reads
+  never rebroadcast chunks, but share the chunk request limit and trusted
+  node with ordinary retrievals (defaults: 2 lookups at once, items up to
+  10 MiB). For a nested item the answer omits
+  `path`, whose intermediate bundle IDs are not authenticated. Loop
+  prevention relies on peers sending `X-AR-IO-Hops`, which releases before
+  this one do not, so the peers asked should be gateways or indexers under
+  the operator's own control. Opt in with
+  `OFFSETS_REMOTE_LOOKUP_ENABLED=true`; requests that came through another
+  gateway (`X-AR-IO-Hops` >= 1, which the `peers` source now sends) never
+  trigger it. Lookups have their own rate limit
+  (`OFFSETS_REMOTE_LOOKUP_RATE_PER_MINUTE`), a deadline
+  (`OFFSETS_REMOTE_LOOKUP_TIMEOUT_MS`), a negative cache
+  (`OFFSETS_REMOTE_NEGATIVE_CACHE_TTL_MS`) and a concurrency cap
+  (`OFFSETS_REMOTE_LOOKUP_MAX_CONCURRENCY`); concurrent lookups for one ID
+  share one. Such answers are counted as `peer-verified` in
+  `offsets_lookup_total`.
+
 ### Changed
 
 ### Fixed

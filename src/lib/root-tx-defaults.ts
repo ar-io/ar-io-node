@@ -80,3 +80,33 @@ export const SHIPPED_CDB64_ROOT_TX_INDEX_SOURCES =
  * before the network sources.
  */
 export const DEFAULT_CDB64_ROOT_TX_INDEX_SOURCES = `${INSTALLED_ROOT_TX_INDEX_SOURCE},${SHIPPED_CDB64_ROOT_TX_INDEX_SOURCES}`;
+
+/**
+ * Root TX source labels `OFFSETS_REMOTE_LOOKUP_SOURCES` may list: only
+ * `peers`. Turbo and remote CDB64 are not offered as hint sources: they share
+ * the data path's limits and do not stop on the lookup's abort signal.
+ */
+export const OFFSETS_REMOTE_LOOKUP_ALLOWED_SOURCES = ['peers'] as const;
+
+/**
+ * Parses `OFFSETS_REMOTE_LOOKUP_SOURCES`, a comma-separated list of
+ * {@link OFFSETS_REMOTE_LOOKUP_ALLOWED_SOURCES}.
+ *
+ * @throws when the list is empty or names anything else.
+ */
+export function parseOffsetsRemoteLookupSources(
+  raw: string,
+): ReadonlySet<string> {
+  const sources = raw
+    .split(',')
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0);
+  const allowed: readonly string[] = OFFSETS_REMOTE_LOOKUP_ALLOWED_SOURCES;
+  const unknown = sources.filter((s) => !allowed.includes(s));
+  if (sources.length === 0 || unknown.length > 0) {
+    throw new Error(
+      `OFFSETS_REMOTE_LOOKUP_SOURCES supports only [${allowed.join(', ')}], got: ${raw}`,
+    );
+  }
+  return new Set(sources);
+}

@@ -800,10 +800,29 @@ paths:
         This is the cheap counterpart to `HEAD /raw/{id}`, which exposes the
         same values in `X-AR-IO-Root-*` headers but only as a side effect of a
         successful data retrieval — on a cache miss that route runs the node's
-        entire retrieval cascade before answering. This endpoint never reads
-        contiguous data and never makes a network request. A hit costs one
-        index read; a miss costs that plus a read or two per local CDB64
-        index.
+        entire retrieval cascade before answering. By default this endpoint
+        never reads contiguous data and never makes a network request. A hit
+        costs one index read; a miss costs that plus a read or two per local
+        CDB64 index.
+
+        With `OFFSETS_REMOTE_LOOKUP_ENABLED=true`, an ID nothing on this node
+        places is then looked up in its `peers` root TX source
+        (`PEERS_ROOT_TX_URLS`, with `peers` listed in `ROOT_TX_LOOKUP_ORDER`;
+        Turbo and remote CDB64 are never asked) for a
+        hint naming its root. The node finds the item in that
+        root's own bundle index, read from Arweave chunks, and answers only
+        once the item's ANS-104 signature verifies over its full contents;
+        the offsets, `size`, `dataSize` and `path` are the ones it found,
+        never the hint's. A hint whose offsets or sizes disagree is a 404.
+        Such an answer carries `path` only for an item in the root bundle's
+        own table (`[rootTxId]`); for a nested item it is omitted, since the
+        intermediate bundle IDs are not authenticated and the root-relative
+        offsets suffice. Requests with `X-AR-IO-Hops` of 1 or more never
+        trigger this lookup. Loop prevention depends on
+        peers sending `X-AR-IO-Hops` (`PeersRootTxIndex` does from this
+        release; older peers do not), so list in `PEERS_ROOT_TX_URLS` only
+        gateways or indexers under your own control; fan-out through older
+        peers is bounded only by their rate limits.
 
         Offsets resolve for any data item this node has unbundled and indexed,
         or that an installed CDB64 index covers, even when none of its bytes
@@ -811,8 +830,15 @@ paths:
         in `ROOT_TX_LOOKUP_ORDER`, as it is by default.
 
         A 200 is cached for `CACHE_DEFAULT_MAX_AGE` seconds, short because a
-        band can be replaced or withdrawn; a 404 for `CACHE_NOT_FOUND_MAX_AGE`
-        seconds with `must-revalidate`; a 500 is `no-store`.
+        band can be replaced or withdrawn; a 500 is `no-store`. A 404 is
+        cached for `CACHE_NOT_FOUND_MAX_AGE` seconds with `must-revalidate`,
+        except while `OFFSETS_REMOTE_LOOKUP_ENABLED=true` when the 404 depends
+        on the remote lookup: it is `no-store` when the lookup was tried and
+        missed (a miss can be transient: rate limit, saturation, deadline)
+        and when it was not tried because the request carried
+        `X-AR-IO-Hops` of 1 or more (a caller without that header could get
+        an answer). No other response depends on `X-AR-IO-Hops`, so none
+        carries `Vary` on it.
 
         A 200 is signed with HTTP Message Signatures (when the gateway signs
         responses, the default), with `Content-Digest` binding the body, so
@@ -904,7 +930,11 @@ paths:
             a recorded offset.
           headers:
             Cache-Control:
-              description: '`public, max-age=<CACHE_NOT_FOUND_MAX_AGE>, must-revalidate`'
+              description: |
+                `public, max-age=<CACHE_NOT_FOUND_MAX_AGE>, must-revalidate`,
+                or, with `OFFSETS_REMOTE_LOOKUP_ENABLED=true`, `no-store` when
+                the remote lookup was tried and missed or was withheld because
+                the request carried `X-AR-IO-Hops` of 1 or more.
               schema:
                 type: string
           content:

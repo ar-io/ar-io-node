@@ -12,6 +12,8 @@ import request from 'supertest';
 
 import {
   buildRootTxOffsets,
+  IndexedRemoteLocation,
+  isCanonicalId,
   resolveRootTxOffsets,
   sendRootTxOffsets,
 } from './ar-io-offsets-builder.js';
@@ -550,4 +552,249 @@ describe('signed /ar-io/offsets answers with Arweave offsets', () => {
       assert.equal(ok, true, 'signature verifies with the gateway key');
     });
   }
+});
+
+describe('resolveRootTxOffsets with a remote fallback', () => {
+  const ITEM_ID = 'wndEaLf1BwnhuNmpDisdl0wWLnIrsVhQnPE0W24cWM8';
+  const ROOT_START = 392971320336631;
+  const ROOT_SIZE = 3555491;
+  const noCdb64 = async () => undefined;
+  const stableRoots =
+    (ids: string[]) =>
+    async (
+      txId: string,
+    ): Promise<{ startOffset: number; dataSize: number } | undefined> =>
+      ids.includes(txId)
+        ? { startOffset: ROOT_START, dataSize: ROOT_SIZE }
+        : undefined;
+  /** A location as computed from the root bundle's index. */
+  const indexed = (
+    overrides: Partial<IndexedRemoteLocation> = {},
+  ): IndexedRemoteLocation => ({
+    rootTxId: ROOT_TX_ID,
+    path: [ROOT_TX_ID],
+    rootOffset: 19512,
+    rootDataOffset: 20788,
+    size: 1293,
+    dataSize: 17,
+    ...overrides,
+  });
+  /** A remote lookup that records whether it was asked. */
+  const remote = (location: IndexedRemoteLocation | undefined = indexed()) => {
+    const calls: number[] = [];
+    return {
+      calls,
+      lookupRemote: async () => {
+        calls.push(1);
+        return location;
+      },
+    };
+  };
+
+  describe('is never asked when something local answers', () => {
+    const cases: [
+      string,
+      string,
+      ContiguousDataAttributes | undefined,
+      () => Promise<RootTxLookupResult | undefined>,
+      string[],
+      string,
+    ][] = [
+      [
+        'local index with offsets',
+        ITEM_ID,
+        attributes({ parentId: ROOT_TX_ID }),
+        noCdb64,
+        [ROOT_TX_ID],
+        'db',
+      ],
+      [
+        'local index without offsets (root only)',
+        ITEM_ID,
+        attributes({
+          rootDataItemOffset: undefined,
+          rootDataOffset: undefined,
+        }),
+        noCdb64,
+        [],
+        'db',
+      ],
+      [
+        'local CDB64 hit',
+        ITEM_ID,
+        undefined,
+        async () => ({
+          rootTxId: ROOT_TX_ID,
+          rootOffset: 500,
+          rootDataOffset: 600,
+        }),
+        [ROOT_TX_ID],
+        'cdb64',
+      ],
+      [
+        'stable L1 transaction',
+        ROOT_TX_ID,
+        attributes({ rootTransactionId: undefined }),
+        noCdb64,
+        [ROOT_TX_ID],
+        'l1',
+      ],
+    ];
+    for (const [name, id, attrs, cdb, roots, source] of cases) {
+      it(name, async () => {
+        const asked = remote();
+        const result = await resolveRootTxOffsets({
+          id,
+          attributes: attrs,
+          lookupLocalCdb64: cdb,
+          getRootArweaveLocation: stableRoots(roots),
+          lookupRemote: asked.lookupRemote,
+        });
+        const today = await resolveRootTxOffsets({
+          id,
+          attributes: attrs,
+          lookupLocalCdb64: cdb,
+          getRootArweaveLocation: stableRoots(roots),
+        });
+        assert.equal(result?.source, source);
+        assert.deepEqual(result, today);
+        assert.equal(asked.calls.length, 0);
+      });
+    }
+
+    it('is a miss, as today, when no remote lookup is given', async () => {
+      const result = await resolveRootTxOffsets({
+        id: ITEM_ID,
+        attributes: undefined,
+        lookupLocalCdb64: noCdb64,
+        getRootArweaveLocation: stableRoots([ROOT_TX_ID]),
+      });
+      assert.equal(result, undefined);
+    });
+  });
+
+  it('answers an index-located location as peer-verified, with its sizes and path', async () => {
+    const result = await resolveRootTxOffsets({
+      id: ITEM_ID,
+      attributes: undefined,
+      lookupLocalCdb64: noCdb64,
+      getRootArweaveLocation: stableRoots([]),
+      lookupRemote: remote().lookupRemote,
+    });
+
+    assert.equal(result?.source, 'peer-verified');
+    assert.deepEqual(result?.offsets, {
+      rootTxId: ROOT_TX_ID,
+      path: [ROOT_TX_ID],
+      rootOffset: 19512,
+      rootDataOffset: 20788,
+      size: 1293,
+      dataSize: 17,
+    });
+  });
+
+  it('is asked without a location lookup, when the ID is given', async () => {
+    const result = await resolveRootTxOffsets({
+      id: ITEM_ID,
+      attributes: undefined,
+      lookupLocalCdb64: noCdb64,
+      lookupRemote: remote().lookupRemote,
+    });
+    assert.equal(result?.source, 'peer-verified');
+  });
+
+  it('adds absolute Arweave offsets when the root is stable', async () => {
+    const result = await resolveRootTxOffsets({
+      id: ITEM_ID,
+      attributes: undefined,
+      lookupLocalCdb64: noCdb64,
+      getRootArweaveLocation: stableRoots([ROOT_TX_ID]),
+      lookupRemote: remote().lookupRemote,
+    });
+
+    assert.equal(result?.offsets.rootArweaveStartOffset, ROOT_START);
+    assert.equal(result?.offsets.rootArweaveDataSize, ROOT_SIZE);
+    assert.equal(result?.offsets.itemArweaveStartOffset, ROOT_START + 19512);
+    assert.equal(result?.offsets.dataArweaveStartOffset, ROOT_START + 20788);
+  });
+
+  it('adds no absolute offsets when the root is unknown', async () => {
+    const result = await resolveRootTxOffsets({
+      id: ITEM_ID,
+      attributes: undefined,
+      lookupLocalCdb64: noCdb64,
+      getRootArweaveLocation: stableRoots([]),
+      lookupRemote: remote().lookupRemote,
+    });
+
+    assert.equal(result?.source, 'peer-verified');
+    assert.equal(result?.offsets.rootArweaveStartOffset, undefined);
+    assert.equal(result?.offsets.itemArweaveStartOffset, undefined);
+    assert.equal(result?.offsets.dataArweaveStartOffset, undefined);
+  });
+
+  const malformed: [string, IndexedRemoteLocation][] = [
+    [
+      'the item as its own root',
+      indexed({ rootTxId: ITEM_ID, path: [ITEM_ID] }),
+    ],
+    [
+      'a non-canonical root alias',
+      indexed({
+        rootTxId: ROOT_TX_ID.slice(0, 42) + 'h',
+        path: [ROOT_TX_ID.slice(0, 42) + 'h'],
+      }),
+    ],
+    ['a negative offset', indexed({ rootOffset: -1 })],
+    ['an empty header', indexed({ rootDataOffset: 19512, size: 17 })],
+    ['sizes that do not add up', indexed({ dataSize: 18 })],
+    ['a path not starting at the root', indexed({ path: [PARENT_ID] })],
+    ['a path naming the item', indexed({ path: [ROOT_TX_ID, ITEM_ID] })],
+  ];
+  for (const [name, location] of malformed) {
+    it(`is a miss for ${name}`, async () => {
+      const result = await resolveRootTxOffsets({
+        id: ITEM_ID,
+        attributes: undefined,
+        lookupLocalCdb64: noCdb64,
+        getRootArweaveLocation: stableRoots([ROOT_TX_ID]),
+        lookupRemote: remote(location).lookupRemote,
+      });
+      assert.equal(result, undefined);
+    });
+  }
+
+  it('is a miss when the remote lookup throws', async () => {
+    const result = await resolveRootTxOffsets({
+      id: ITEM_ID,
+      attributes: undefined,
+      lookupLocalCdb64: noCdb64,
+      getRootArweaveLocation: stableRoots([ROOT_TX_ID]),
+      lookupRemote: async () => {
+        throw new Error('boom');
+      },
+    });
+    assert.equal(result, undefined);
+  });
+});
+
+describe('isCanonicalId', () => {
+  it('accepts a canonical ID', () => {
+    assert.equal(isCanonicalId(ROOT_TX_ID), true);
+  });
+
+  it('rejects an alias decoding to the same bytes', () => {
+    const alias = ROOT_TX_ID.slice(0, 42) + 'h';
+    assert.deepEqual(
+      Buffer.from(alias, 'base64url'),
+      Buffer.from(ROOT_TX_ID, 'base64url'),
+    );
+    assert.equal(isCanonicalId(alias), false);
+  });
+
+  it('rejects malformed values', () => {
+    for (const value of [undefined, 42, '', 'short', ROOT_TX_ID + 'A']) {
+      assert.equal(isCanonicalId(value), false);
+    }
+  });
 });

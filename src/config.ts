@@ -21,6 +21,7 @@ import { verificationPriorities } from './constants.js';
 import {
   DEFAULT_CDB64_ROOT_TX_INDEX_SOURCES,
   DEFAULT_ROOT_TX_LOOKUP_ORDER,
+  parseOffsetsRemoteLookupSources,
 } from './lib/root-tx-defaults.js';
 
 //
@@ -768,6 +769,67 @@ export const PEERS_ROOT_TX_RATE_LIMIT_INTERVAL = env.varOrDefault(
   'PEERS_ROOT_TX_RATE_LIMIT_INTERVAL',
   'minute',
 ) as 'second' | 'minute' | 'hour' | 'day';
+
+// `GET /ar-io/offsets/:id` fallback to remote root TX sources. When nothing on
+// this node places an ID (local index, local CDB64, stable L1 check), the
+// route may ask its peers (PEERS_ROOT_TX_URLS, when `peers` is in
+// ROOT_TX_LOOKUP_ORDER) for a hint naming the item's root, and answers only
+// with a location it finds itself in that root's own bundle index (read from
+// Arweave chunks) and authenticates by the item's signature over its full
+// contents. Off by default: the endpoint otherwise never
+// makes a network request. Requests that arrived through another gateway
+// (`X-AR-IO-Hops` >= 1) never trigger it.
+export const OFFSETS_REMOTE_LOOKUP_ENABLED =
+  env.varOrDefault('OFFSETS_REMOTE_LOOKUP_ENABLED', 'false') === 'true';
+
+// Root TX sources asked for a hint, by source label: only `peers` (the
+// default) is supported; anything else is a startup error.
+export const OFFSETS_REMOTE_LOOKUP_SOURCES = parseOffsetsRemoteLookupSources(
+  env.varOrDefault('OFFSETS_REMOTE_LOOKUP_SOURCES', 'peers'),
+);
+
+// Remote offsets lookups in flight at once. When all are busy, a request for
+// another ID is answered 404 at once rather than queued.
+export const OFFSETS_REMOTE_LOOKUP_MAX_CONCURRENCY = env.positiveIntOrDefault(
+  'OFFSETS_REMOTE_LOOKUP_MAX_CONCURRENCY',
+  2,
+);
+
+// Remote offsets lookups started per minute (burst up to 10), on a token
+// bucket of their own. When it is empty, a request is a 404 at once.
+export const OFFSETS_REMOTE_LOOKUP_RATE_PER_MINUTE = env.positiveIntOrDefault(
+  'OFFSETS_REMOTE_LOOKUP_RATE_PER_MINUTE',
+  120,
+);
+
+// Deadline for one whole remote offsets lookup (the hint and the bundle index
+// search); past it the request is a 404.
+export const OFFSETS_REMOTE_LOOKUP_TIMEOUT_MS = env.positiveIntOrDefault(
+  'OFFSETS_REMOTE_LOOKUP_TIMEOUT_MS',
+  10000,
+);
+// Node replaces a timer delay above 2^31 - 1 ms with 1 ms, which would abort
+// every lookup at once.
+if (OFFSETS_REMOTE_LOOKUP_TIMEOUT_MS > 2147483647) {
+  throw new Error(
+    `OFFSETS_REMOTE_LOOKUP_TIMEOUT_MS must be at most 2147483647, got: ${OFFSETS_REMOTE_LOOKUP_TIMEOUT_MS}`,
+  );
+}
+
+// Largest data item (header + payload) the remote offsets lookup will
+// authenticate by streaming it from Arweave chunks to verify its signature;
+// a larger item is a 404.
+export const OFFSETS_REMOTE_VERIFY_MAX_BYTES = env.positiveIntOrDefault(
+  'OFFSETS_REMOTE_VERIFY_MAX_BYTES',
+  10485760,
+);
+
+// How long an ID whose remote lookup found nothing (or a mismatch, an error
+// or the deadline) is answered 404 without being looked up again.
+export const OFFSETS_REMOTE_NEGATIVE_CACHE_TTL_MS = env.positiveIntOrDefault(
+  'OFFSETS_REMOTE_NEGATIVE_CACHE_TTL_MS',
+  30000,
+);
 
 // Chain-anchored chunk metadata source (offset → tx + data_root via
 // reference-peer `/chunk/{offset}/data` headers, cross-checked against

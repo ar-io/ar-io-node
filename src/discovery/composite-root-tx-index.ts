@@ -20,7 +20,7 @@ export class CompositeRootTxIndex implements DataItemRootIndex {
   private circuitBreakers: Map<
     string,
     CircuitBreaker<
-      [string],
+      [string, AbortSignal?],
       | {
           rootTxId: string;
           path?: string[];
@@ -58,6 +58,7 @@ export class CompositeRootTxIndex implements DataItemRootIndex {
   constructor({
     log,
     indexes,
+    breakerNamePrefix = '',
     circuitBreakerOptions = {
       timeout: config.ROOT_TX_INDEX_CIRCUIT_BREAKER_TIMEOUT_MS,
       errorThresholdPercentage:
@@ -68,6 +69,13 @@ export class CompositeRootTxIndex implements DataItemRootIndex {
   }: {
     log: winston.Logger;
     indexes: DataItemRootIndex[];
+    /**
+     * Prefixed to each circuit breaker's name and its `breaker` metric label,
+     * so a second composite over the same index classes (the offsets route's
+     * hints) never shares state samples with the data path's. Empty by
+     * default: the data path's names and labels are unchanged.
+     */
+    breakerNamePrefix?: '' | 'offsets-hint-';
     circuitBreakerOptions?: CircuitBreaker.Options;
   }) {
     this.log = log.child({ class: this.constructor.name });
@@ -77,22 +85,29 @@ export class CompositeRootTxIndex implements DataItemRootIndex {
     this.circuitBreakers = new Map();
     for (const index of indexes) {
       const name = index.constructor.name;
-      const breaker = new CircuitBreaker((id: string) => index.getRootTx(id), {
-        ...circuitBreakerOptions,
-        name,
-      });
+      const breaker = new CircuitBreaker(
+        (id: string, signal?: AbortSignal) =>
+          signal === undefined
+            ? index.getRootTx(id)
+            : index.getRootTx(id, { signal }),
+        {
+          ...circuitBreakerOptions,
+          name: `${breakerNamePrefix}${name}`,
+        },
+      );
 
       // Register metrics for this circuit breaker
       // Map class names to BreakerSource values
       // Handle GraphQL as a special case to keep it as one word
-      const breakerSourceName = name
-        .replace('RootTxIndex', '')
-        .replace('GraphQL', 'Graphql')
-        .replace('HyperBeam', 'Hyperbeam')
-        .replace(/([A-Z])/g, '-$1')
-        .toLowerCase()
-        .replace(/^-/, '')
-        .concat('-root-tx-index') as metrics.BreakerSource;
+      const breakerSourceName = (breakerNamePrefix +
+        name
+          .replace('RootTxIndex', '')
+          .replace('GraphQL', 'Graphql')
+          .replace('HyperBeam', 'Hyperbeam')
+          .replace(/([A-Z])/g, '-$1')
+          .toLowerCase()
+          .replace(/^-/, '')
+          .concat('-root-tx-index')) as metrics.BreakerSource;
 
       // Use both deprecated and new metrics setup for compatibility
       metrics.circuitBreakerMetrics.add(breaker);
@@ -125,6 +140,10 @@ export class CompositeRootTxIndex implements DataItemRootIndex {
    * source supplies one, rather than probing remote sources for richer
    * metadata it will derive locally. When omitted, the default actionable
    * acceptance above applies.
+   *
+   * `opts.sources` restricts the lookup to the indexes with those source
+   * labels (see {@link GetRootTxOptions.sources}); the rest are skipped
+   * without being probed.
    *
    * @param id - base64url data item / transaction ID to resolve.
    * @param opts - optional lookup options; see {@link GetRootTxOptions}.
@@ -173,6 +192,14 @@ export class CompositeRootTxIndex implements DataItemRootIndex {
       const sourceName = this.getSourceName(indexName);
       const circuitBreaker = this.circuitBreakers.get(indexName)!;
 
+      opts?.signal?.throwIfAborted();
+
+      // Skip indexes the caller excluded: not probed, so neither their circuit
+      // breaker nor their per-source metrics see this lookup.
+      if (opts?.sources !== undefined && !opts.sources.has(sourceName)) {
+        continue;
+      }
+
       // Skip if circuit is open
       if (circuitBreaker.opened) {
         log.debug('Skipping index due to open circuit', {
@@ -201,7 +228,9 @@ export class CompositeRootTxIndex implements DataItemRootIndex {
 
         // Execute with circuit breaker protection
         probedCount++;
-        result = await circuitBreaker.fire(id);
+        result = await (opts?.signal === undefined
+          ? circuitBreaker.fire(id)
+          : circuitBreaker.fire(id, opts.signal));
       } catch (error: any) {
         const lookupDuration = Date.now() - lookupStartTime;
         metrics.rootTxLookupDurationSummary.observe(
