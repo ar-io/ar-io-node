@@ -226,7 +226,15 @@ export interface RepairRunOptions {
   optimize: boolean;
   /** Stop before writing a window that would rewrite more rows than this. */
   maxRowsPerWindow: number;
+  /**
+   * Items per insert. The ids travel as query parameters in the request URL,
+   * which ClickHouse caps (`http_max_uri_size`, 1 MiB by default), so a
+   * window is written in batches of at most this many (about 150 bytes each).
+   */
+  insertBatchSize?: number;
 }
+
+export const DEFAULT_INSERT_BATCH_SIZE = 1000;
 
 export interface RepairRunResult {
   apply: boolean;
@@ -324,17 +332,21 @@ export async function runNestedOffsetRepair({
         `Heights ${start}-${end} would rewrite ${repairs.length} rows, more than --max-rows-per-window ${options.maxRowsPerWindow}; nothing written for them`,
       );
     }
-    await (writer as ClickHouseCommander).command({
-      query: insert,
-      query_params: {
-        from: start,
-        to: end,
-        ids: repairs.map((r) => r.id),
-        parents: repairs.map((r) => r.parentId),
-        offsets: repairs.map((r) => r.rootParentOffset),
-      },
-      clickhouse_settings: { ...REPAIR_WRITE_SETTINGS },
-    });
+    const batchSize = options.insertBatchSize ?? DEFAULT_INSERT_BATCH_SIZE;
+    for (let i = 0; i < repairs.length; i += batchSize) {
+      const batch = repairs.slice(i, i + batchSize);
+      await (writer as ClickHouseCommander).command({
+        query: insert,
+        query_params: {
+          from: start,
+          to: end,
+          ids: batch.map((r) => r.id),
+          parents: batch.map((r) => r.parentId),
+          offsets: batch.map((r) => r.rootParentOffset),
+        },
+        clickhouse_settings: { ...REPAIR_WRITE_SETTINGS },
+      });
+    }
     for (let p = partitionOf(start); p <= partitionOf(end); p++) {
       touched.add(p);
     }

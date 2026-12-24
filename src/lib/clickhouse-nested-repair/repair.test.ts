@@ -202,12 +202,20 @@ function fakeReader(windows: ItemRow[][]): ClickHouseQuerier & {
   };
 }
 
-function fakeWriter(): ClickHouseCommander & { commands: string[] } {
+function fakeWriter(): ClickHouseCommander & {
+  commands: string[];
+  idBatches: string[][];
+} {
   const commands: string[] = [];
+  const idBatches: string[][] = [];
   return {
     commands,
-    async command({ query }) {
+    idBatches,
+    async command({ query, query_params }) {
       commands.push(query);
+      if (query_params?.ids !== undefined) {
+        idBatches.push(query_params.ids as string[]);
+      }
       return {};
     },
     async close() {},
@@ -251,6 +259,27 @@ describe('runNestedOffsetRepair', () => {
     );
     assert.equal(result.remainingAfterApply, 0);
     assert.deepEqual(result.partitionsOptimized, [15]);
+  });
+
+  it('writes a window in batches of at most insertBatchSize items', async () => {
+    const writer = fakeWriter();
+    const many = Array.from({ length: 5 }, (_, i) =>
+      nested({ id: id(200 + i) }),
+    );
+    const fixed = many.map((row) => ({ ...row, rootParentOffset: 2000 }));
+    const result = await runNestedOffsetRepair({
+      reader: fakeReader([many, fixed]),
+      writer,
+      log,
+      options: { ...runOptions, apply: true, insertBatchSize: 2 },
+    });
+    assert.deepEqual(
+      writer.idBatches.map((b) => b.length),
+      [2, 2, 1],
+    );
+    assert.equal(new Set(writer.idBatches.flat()).size, 5);
+    assert.equal(writer.commands.length, 4);
+    assert.equal(result.remainingAfterApply, 0);
   });
 
   it('fails when a written window still needs repair', async () => {
