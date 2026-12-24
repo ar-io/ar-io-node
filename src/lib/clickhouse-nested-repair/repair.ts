@@ -30,7 +30,6 @@
 import type { Logger } from 'winston';
 
 import {
-  CLICKHOUSE_WINDOW_QUERY,
   ClickHouseQuerier,
   ExportRow,
   exportRowToItemRow,
@@ -43,12 +42,45 @@ import {
   UnrepairedReason,
 } from '../../index-export/kinds/root-tx/sources/rows.js';
 
-/** One item to rewrite: hex ids, as the window query returns them. */
+/**
+ * One item placement to rewrite: its full storage key (`height`,
+ * `block_transaction_index`, `id`; `is_data_item` is always true here), the
+ * root and parent it was proven under, and the proven offset. Hex ids, as
+ * the window query returns them.
+ */
 export interface NestedRepair {
+  height: number;
+  blockTransactionIndex: number;
   id: string;
+  rootTxId: string;
   parentId: string;
   rootParentOffset: number;
 }
+
+/**
+ * A window row with what a repair needs beyond the export's: the item's
+ * position in its block, and how many distinct placements (`height`,
+ * `block_transaction_index`) the item and its parent have in the window,
+ * with the parent's root.
+ */
+export interface RepairRow extends ItemRow {
+  blockTransactionIndex: number;
+  placements: number;
+  parentRootTxId?: Buffer;
+  parentPlacements?: number;
+}
+
+/**
+ * Why a nested item is not rewritten: the export's reasons, plus
+ * `duplicate_placement` (the item, or its parent, has more than one
+ * placement in the window, so the proof can't be bound to one of them) and
+ * `parent_other_root` (the parent row the base comes from is in another
+ * root).
+ */
+export type RepairUnproven =
+  | UnrepairedReason
+  | 'duplicate_placement'
+  | 'parent_other_root';
 
 export interface RepairCounts {
   rows: number;
@@ -60,7 +92,7 @@ export interface RepairCounts {
   /** Nested items with absolute offsets under a 0: correct as they are. */
   absolute: number;
   /** Nested items left alone, by why they can't be proven. */
-  unproven: Partial<Record<UnrepairedReason, number>>;
+  unproven: Partial<Record<RepairUnproven, number>>;
 }
 
 export const newRepairCounts = (): RepairCounts => ({
@@ -79,7 +111,7 @@ export function addCounts(into: RepairCounts, from: RepairCounts): void {
   into.repair += from.repair;
   into.absolute += from.absolute;
   for (const [reason, n] of Object.entries(from.unproven)) {
-    const key = reason as UnrepairedReason;
+    const key = reason as RepairUnproven;
     into.unproven[key] = (into.unproven[key] ?? 0) + (n ?? 0);
   }
 }
@@ -88,9 +120,11 @@ export function addCounts(into: RepairCounts, from: RepairCounts): void {
  * The rows of one window that {@link placePayload} repairs: nested one
  * level, `root_parent_offset` 0, offsets relative to the parent's payload
  * and fitting it. The new `root_parent_offset` is where that payload starts
- * in the root, the parent's `data_offset`.
+ * in the root, the parent's `data_offset`. Only an item with one placement
+ * in the window, under a parent with one placement there in the same root,
+ * is written; the proof is bound to that placement's storage key.
  */
-export function planRepairs(rows: ItemRow[]): {
+export function planRepairs(rows: RepairRow[]): {
   repairs: NestedRepair[];
   counts: RepairCounts;
 } {
@@ -100,7 +134,7 @@ export function planRepairs(rows: ItemRow[]): {
     counts.rows += 1;
     if (!isNested(row)) continue;
     counts.nested += 1;
-    const unproven = (reason: UnrepairedReason) => {
+    const unproven = (reason: RepairUnproven) => {
       counts.unproven[reason] = (counts.unproven[reason] ?? 0) + 1;
     };
     const { offset, dataOffset } = row;
@@ -122,13 +156,33 @@ export function planRepairs(rows: ItemRow[]): {
       else counts.placed += 1;
       continue;
     }
-    if (row.parentId === undefined || placed.base <= 0) {
+    if (
+      row.parentId === undefined ||
+      row.rootTxId === undefined ||
+      placed.base <= 0
+    ) {
       unproven('no_parent');
+      continue;
+    }
+    // The base is the parent's payload start in one root; a parent row from
+    // another root (a re-bundled parent) says nothing about this one.
+    if (
+      row.parentRootTxId === undefined ||
+      !row.parentRootTxId.equals(row.rootTxId)
+    ) {
+      unproven('parent_other_root');
+      continue;
+    }
+    if (row.placements !== 1 || row.parentPlacements !== 1) {
+      unproven('duplicate_placement');
       continue;
     }
     counts.repair += 1;
     repairs.push({
+      height: row.height,
+      blockTransactionIndex: row.blockTransactionIndex,
       id: row.id.toString('hex').toUpperCase(),
+      rootTxId: row.rootTxId.toString('hex').toUpperCase(),
       parentId: row.parentId.toString('hex').toUpperCase(),
       rootParentOffset: placed.base,
     });
@@ -151,12 +205,13 @@ const quoteIdentifier = (name: string) => {
 };
 
 /**
- * Inserts, for each listed item in the heights, its latest version per
- * (height, position, id) with the proven `root_parent_offset` and
- * `inserted_at` now. Only versions that still hold 0 under the same parent
- * are copied, so a version fixed since planning, or an id under another
- * parent, is never touched. The outer SELECT gives no aliases, so nothing in
- * its WHERE can resolve to a rewritten value.
+ * Inserts, for each planned placement, the latest version of exactly that
+ * storage key (`height`, `block_transaction_index`, `id`) with the proven
+ * `root_parent_offset` and `inserted_at` now: one row per planned repair.
+ * Only a version that still holds 0 under the planned parent and root is
+ * copied, so a version fixed since planning, or any other placement of the
+ * id, is never touched. The outer SELECT gives no aliases, so nothing in its
+ * WHERE can resolve to a rewritten value.
  */
 export function buildRepairInsert(columns: string[]): string {
   for (const required of ['root_parent_offset', 'inserted_at', 'id']) {
@@ -179,12 +234,159 @@ export function buildRepairInsert(columns: string[]): string {
     FROM transactions
     WHERE height >= {from:UInt32} AND height <= {to:UInt32}
       AND is_data_item
-      AND id IN (SELECT unhex(arrayJoin({ids:Array(String)})))
+      AND (height, block_transaction_index, id) IN (${PLANNED_KEYS})
     ORDER BY inserted_at DESC
     LIMIT 1 BY height, block_transaction_index, id
   ) AS latest
   WHERE latest.root_parent_offset = 0
-    AND hex(latest.parent_id) = transform(hex(latest.id), {ids:Array(String)}, {parents:Array(String)}, '')`;
+    AND hex(latest.parent_id) = transform(hex(latest.id), {ids:Array(String)}, {parents:Array(String)}, '')
+    AND hex(latest.root_transaction_id) = transform(hex(latest.id), {ids:Array(String)}, {roots:Array(String)}, '')`;
+}
+
+/** The planned storage keys, from the parallel arrays a batch sends. */
+const PLANNED_KEYS = `
+      SELECT t.1, toUInt16(t.2), unhex(t.3)
+      FROM (
+        SELECT arrayJoin(arrayZip(
+          {heights:Array(UInt32)}, {btis:Array(UInt32)}, {ids:Array(String)}
+        )) AS t
+      )`;
+
+/**
+ * The latest `root_parent_offset` of each planned storage key: what a
+ * write must have left there.
+ */
+export const WRITTEN_KEYS_QUERY = `
+  SELECT
+    hex(id) AS id,
+    argMax(root_parent_offset, inserted_at) AS root_parent_offset
+  FROM transactions
+  WHERE height >= {from:UInt32} AND height <= {to:UInt32}
+    AND is_data_item
+    AND (height, block_transaction_index, id) IN (${PLANNED_KEYS})
+  GROUP BY height, block_transaction_index, id`;
+
+/** A batch's parameters: parallel arrays, one entry per planned placement. */
+export function batchParams(
+  from: number,
+  to: number,
+  batch: NestedRepair[],
+): Record<string, unknown> {
+  return {
+    from,
+    to,
+    heights: batch.map((r) => r.height),
+    btis: batch.map((r) => r.blockTransactionIndex),
+    ids: batch.map((r) => r.id),
+    roots: batch.map((r) => r.rootTxId),
+    parents: batch.map((r) => r.parentId),
+    offsets: batch.map((r) => r.rootParentOffset),
+  };
+}
+
+/**
+ * The repair's window query: the export's (the latest version per id, and
+ * for an item inside a nested bundle that bundle's row from the window),
+ * plus the item's `block_transaction_index`, the parent's root, and how many
+ * distinct placements each has in the window.
+ */
+export const REPAIR_WINDOW_QUERY = `
+  SELECT
+    hex(i.id) AS id,
+    hex(i.parent_id) AS parent_id,
+    hex(i.root_transaction_id) AS root_transaction_id,
+    i.height AS height,
+    i.block_transaction_index AS block_transaction_index,
+    i.placements AS placements,
+    i.item_offset AS item_offset,
+    i.item_data_offset AS item_data_offset,
+    i.item_size AS item_size,
+    i.item_data_size AS item_data_size,
+    i.root_parent_offset AS root_parent_offset,
+    hex(p.parent_id) AS parent_parent_id,
+    p.data_offset AS parent_data_offset,
+    p.data_size AS parent_data_size,
+    p.root_parent_offset AS parent_root_parent_offset,
+    hex(p.root_transaction_id) AS parent_root_transaction_id,
+    p.placements AS parent_placements
+  FROM (
+    SELECT
+      id,
+      latest.1 AS parent_id,
+      latest.2 AS root_transaction_id,
+      latest.3 AS height,
+      latest.4 AS item_offset,
+      latest.5 AS item_data_offset,
+      latest.6 AS item_size,
+      latest.7 AS root_parent_offset,
+      latest.8 AS item_data_size,
+      latest.9 AS block_transaction_index,
+      placements
+    FROM (
+      SELECT
+        id,
+        argMax(
+          (parent_id, root_transaction_id, height, "offset", data_offset,
+           "size", root_parent_offset, data_size, block_transaction_index),
+          (height, block_transaction_index, inserted_at)
+        ) AS latest,
+        uniqExact(height, block_transaction_index) AS placements
+      FROM transactions
+      WHERE height >= {from:UInt32} AND height <= {to:UInt32}
+        AND is_data_item
+      GROUP BY id
+    )
+  ) AS i
+  ANY LEFT JOIN (
+    SELECT
+      id,
+      latest.1 AS parent_id,
+      latest.2 AS data_offset,
+      latest.3 AS data_size,
+      latest.4 AS root_parent_offset,
+      latest.5 AS root_transaction_id,
+      placements
+    FROM (
+      SELECT
+        id,
+        argMax(
+          (parent_id, data_offset, data_size, root_parent_offset,
+           root_transaction_id),
+          (height, block_transaction_index, inserted_at)
+        ) AS latest,
+        uniqExact(height, block_transaction_index) AS placements
+      FROM transactions
+      WHERE height >= {from:UInt32} AND height <= {to:UInt32}
+        AND is_data_item
+        AND id IN (
+          SELECT parent_id FROM transactions
+          WHERE height >= {from:UInt32} AND height <= {to:UInt32}
+            AND is_data_item AND parent_id != root_transaction_id
+        )
+      GROUP BY id
+    )
+  ) AS p ON p.id = i.parent_id`;
+
+interface RepairWindowRow extends ExportRow {
+  block_transaction_index: number | string;
+  placements: number | string;
+  parent_root_transaction_id: string;
+  parent_placements: number | string;
+}
+
+export function repairWindowRowToRow(raw: RepairWindowRow): RepairRow {
+  const row = exportRowToItemRow(raw);
+  return {
+    ...row,
+    blockTransactionIndex: Number(raw.block_transaction_index),
+    placements: Number(raw.placements),
+    parentRootTxId:
+      raw.parent_root_transaction_id === ''
+        ? undefined
+        : Buffer.from(raw.parent_root_transaction_id, 'hex'),
+    parentPlacements:
+      row.parent === undefined ? undefined : Number(raw.parent_placements),
+  };
 }
 
 /** The part of `@clickhouse/client` a repair writes with. */
@@ -251,20 +453,49 @@ async function readWindow(
   reader: ClickHouseQuerier,
   from: number,
   to: number,
-): Promise<ItemRow[]> {
+): Promise<RepairRow[]> {
   const result = await reader.query({
-    query: CLICKHOUSE_WINDOW_QUERY,
+    query: REPAIR_WINDOW_QUERY,
     format: 'JSONEachRow',
     query_params: { from, to },
     clickhouse_settings: { ...REPAIR_READ_SETTINGS },
   });
-  const rows: ItemRow[] = [];
+  const rows: RepairRow[] = [];
   for await (const batch of result.stream()) {
     for (const line of batch) {
-      rows.push(exportRowToItemRow(line.json<ExportRow>()));
+      rows.push(repairWindowRowToRow(line.json<RepairWindowRow>()));
     }
   }
   return rows;
+}
+
+/**
+ * Checks that every key in `batch` now carries its planned offset as its
+ * latest version; returns how many don't.
+ */
+async function unwrittenKeys(
+  reader: ClickHouseQuerier,
+  from: number,
+  to: number,
+  batch: NestedRepair[],
+): Promise<number> {
+  const result = await reader.query({
+    query: WRITTEN_KEYS_QUERY,
+    format: 'JSONEachRow',
+    query_params: batchParams(from, to, batch),
+    clickhouse_settings: { ...REPAIR_READ_SETTINGS },
+  });
+  const written = new Map<string, number>();
+  for await (const lines of result.stream()) {
+    for (const line of lines) {
+      const r = line.json<{
+        id: string;
+        root_parent_offset: number | string;
+      }>();
+      written.set(r.id.toUpperCase(), Number(r.root_parent_offset));
+    }
+  }
+  return batch.filter((r) => written.get(r.id) !== r.rootParentOffset).length;
 }
 
 async function insertableColumns(reader: ClickHouseQuerier): Promise<string[]> {
@@ -310,7 +541,6 @@ export async function runNestedOffsetRepair({
   };
   const columns = options.apply ? await insertableColumns(reader) : [];
   const insert = options.apply ? buildRepairInsert(columns) : '';
-  const touched = new Set<number>();
 
   for (
     let start = options.from;
@@ -333,28 +563,23 @@ export async function runNestedOffsetRepair({
       );
     }
     const batchSize = options.insertBatchSize ?? DEFAULT_INSERT_BATCH_SIZE;
+    let unwritten = 0;
     for (let i = 0; i < repairs.length; i += batchSize) {
       const batch = repairs.slice(i, i + batchSize);
       await (writer as ClickHouseCommander).command({
         query: insert,
-        query_params: {
-          from: start,
-          to: end,
-          ids: batch.map((r) => r.id),
-          parents: batch.map((r) => r.parentId),
-          offsets: batch.map((r) => r.rootParentOffset),
-        },
+        query_params: batchParams(start, end, batch),
         clickhouse_settings: { ...REPAIR_WRITE_SETTINGS },
       });
+      // The keys just written, by key: each must now carry its offset.
+      unwritten += await unwrittenKeys(reader, start, end, batch);
     }
-    for (let p = partitionOf(start); p <= partitionOf(end); p++) {
-      touched.add(p);
-    }
+    // And the window as a whole: nothing left that the plan would repair.
     const again = planRepairs(await readWindow(reader, start, end));
-    result.remainingAfterApply += again.counts.repair;
-    if (again.counts.repair > 0) {
+    result.remainingAfterApply += unwritten + again.counts.repair;
+    if (unwritten > 0 || again.counts.repair > 0) {
       throw new Error(
-        `Heights ${start}-${end}: ${again.counts.repair} of ${repairs.length} rows still need repair after the insert`,
+        `Heights ${start}-${end}: ${unwritten} of ${repairs.length} written keys lack their offset and ${again.counts.repair} rows still need repair after the insert`,
       );
     }
     log.info('Window repaired', {
@@ -364,8 +589,17 @@ export async function runNestedOffsetRepair({
     });
   }
 
+  // Every partition the range spans, written to on this run or not: a run
+  // that wrote but failed before merging leaves nothing to write on a
+  // retry, and the retry must still merge what the first run wrote. A
+  // partition with no new versions is rewritten for nothing, so choose
+  // --from/--to to cover only partitions being repaired.
   if (options.apply && options.optimize) {
-    for (const partition of [...touched].sort((a, b) => a - b)) {
+    for (
+      let partition = partitionOf(options.from);
+      partition <= partitionOf(options.to);
+      partition++
+    ) {
       log.info('Optimizing partition', { partition });
       await (writer as ClickHouseCommander).command({
         query: `OPTIMIZE TABLE transactions PARTITION ${partition} FINAL`,

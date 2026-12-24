@@ -9,12 +9,14 @@ import { describe, it } from 'node:test';
 import winston from 'winston';
 
 import type { ClickHouseQuerier } from '../../index-export/kinds/root-tx/sources/clickhouse.js';
-import type { ItemRow } from '../../index-export/kinds/root-tx/sources/rows.js';
 import {
   buildRepairInsert,
   ClickHouseCommander,
   planRepairs,
+  RepairRow,
+  REPAIR_WINDOW_QUERY,
   runNestedOffsetRepair,
+  WRITTEN_KEYS_QUERY,
 } from './repair.js';
 
 const log = winston.createLogger({ silent: true });
@@ -31,7 +33,7 @@ const parent = {
   rootParentOffset: 0,
 };
 
-const nested = (over: Partial<ItemRow>): ItemRow => ({
+const nested = (over: Partial<RepairRow>): RepairRow => ({
   id: id(9),
   parentId: PARENT,
   rootTxId: ROOT,
@@ -43,20 +45,59 @@ const nested = (over: Partial<ItemRow>): ItemRow => ({
   dataSize: 1000,
   rootParentOffset: 0,
   parent,
+  blockTransactionIndex: 7,
+  placements: 1,
+  parentRootTxId: ROOT,
+  parentPlacements: 1,
   ...over,
 });
+
+const hex = (b: Buffer) => b.toString('hex').toUpperCase();
 
 describe('planRepairs', () => {
   it("rewrites relative offsets under a 0 to the parent's payload start", () => {
     const { repairs, counts } = planRepairs([nested({})]);
     assert.deepEqual(repairs, [
       {
-        id: id(9).toString('hex').toUpperCase(),
-        parentId: PARENT.toString('hex').toUpperCase(),
+        height: 1_500_000,
+        blockTransactionIndex: 7,
+        id: hex(id(9)),
+        rootTxId: hex(ROOT),
+        parentId: hex(PARENT),
         rootParentOffset: 2000,
       },
     ]);
     assert.equal(counts.repair, 1);
+  });
+
+  it('writes neither placement of an item re-bundled into two roots', () => {
+    // X under parent P in root A (P's payload at 8,000) and in root B (at
+    // 2,000). The window's latest X row is B's; it has two placements.
+    const rootB = id(4);
+    const { repairs, counts } = planRepairs([
+      nested({
+        rootTxId: rootB,
+        parent: { ...parent, parentId: rootB },
+        parentRootTxId: rootB,
+        placements: 2,
+      }),
+    ]);
+    assert.deepEqual(repairs, []);
+    assert.equal(counts.unproven.duplicate_placement, 1);
+  });
+
+  it('writes nothing when the parent has placements in more than one root', () => {
+    const { repairs, counts } = planRepairs([nested({ parentPlacements: 2 })]);
+    assert.deepEqual(repairs, []);
+    assert.equal(counts.unproven.duplicate_placement, 1);
+  });
+
+  it('never takes a base from a parent row in another root', () => {
+    const { repairs, counts } = planRepairs([
+      nested({ parentRootTxId: id(4) }),
+    ]);
+    assert.deepEqual(repairs, []);
+    assert.equal(counts.unproven.parent_other_root, 1);
   });
 
   it('leaves absolute offsets under a 0 as they are', () => {
@@ -134,9 +175,23 @@ describe('buildRepairInsert', () => {
       sql,
       /latest\.`parent_id`, now\(\), transform\(hex\(latest\.id\)/,
     );
-    // Only versions that still hold 0 under the planned parent.
+    // Only versions that still hold 0 under the planned parent and root.
     assert.match(sql, /WHERE latest\.root_parent_offset = 0/);
+    assert.match(
+      sql,
+      /hex\(latest\.root_transaction_id\) = transform\(hex\(latest\.id\), \{ids:Array\(String\)\}, \{roots:Array\(String\)\}/,
+    );
     assert.match(sql, /LIMIT 1 BY height, block_transaction_index, id/);
+    // Exactly the planned storage keys, not every version of the id.
+    assert.match(
+      sql,
+      /AND \(height, block_transaction_index, id\) IN \(\s*SELECT t\.1, toUInt16\(t\.2\), unhex\(t\.3\)/,
+    );
+    assert.match(
+      sql,
+      /arrayZip\(\s*\{heights:Array\(UInt32\)\}, \{btis:Array\(UInt32\)\}, \{ids:Array\(String\)\}/,
+    );
+    assert.doesNotMatch(sql, /AND id IN/);
     // No aliases in the outer SELECT that its WHERE could resolve to.
     const outer = sql.slice(sql.indexOf('SELECT'), sql.indexOf('FROM ('));
     assert.doesNotMatch(outer, /\bAS\b/);
@@ -157,13 +212,28 @@ describe('buildRepairInsert', () => {
   });
 });
 
-/** A reader answering the window query with `windows[n]` on its n-th call. */
-function fakeReader(windows: ItemRow[][]): ClickHouseQuerier & {
+/**
+ * A reader answering the window query with `windows[n]` on its n-th call,
+ * and the written-keys check with `written(params)` (by default, every
+ * planned key carries its planned offset).
+ */
+function fakeReader(
+  windows: RepairRow[][],
+  written?: (params: Record<string, unknown>) => {
+    id: string;
+    root_parent_offset: number;
+  }[],
+): ClickHouseQuerier & {
   calls: string[];
 } {
   const calls: string[] = [];
   let windowCall = 0;
-  const toExport = (row: ItemRow) => ({
+  const echo = (params: Record<string, unknown>) =>
+    (params.ids as string[]).map((key, i) => ({
+      id: key,
+      root_parent_offset: (params.offsets as number[])[i],
+    }));
+  const toExport = (row: RepairRow) => ({
     id: row.id.toString('hex'),
     parent_id: row.parentId?.toString('hex') ?? '',
     root_transaction_id: row.rootTxId?.toString('hex') ?? '',
@@ -177,18 +247,28 @@ function fakeReader(windows: ItemRow[][]): ClickHouseQuerier & {
     parent_data_offset: row.parent?.dataOffset ?? 0,
     parent_data_size: row.parent?.dataSize ?? 0,
     parent_root_parent_offset: row.parent?.rootParentOffset ?? 0,
+    block_transaction_index: row.blockTransactionIndex,
+    placements: row.placements,
+    parent_root_transaction_id: row.parentRootTxId?.toString('hex') ?? '',
+    parent_placements: row.parentPlacements ?? 0,
   });
   return {
     calls,
-    async query({ query }) {
+    async query({ query, query_params }) {
       calls.push(query);
-      const rows: unknown[] = query.includes('system.columns')
-        ? [
-            { name: 'id' },
-            { name: 'inserted_at' },
-            { name: 'root_parent_offset' },
-          ]
-        : (windows[windowCall++] ?? []).map(toExport);
+      let rows: unknown[];
+      if (query.includes('system.columns')) {
+        rows = [
+          { name: 'id' },
+          { name: 'inserted_at' },
+          { name: 'root_parent_offset' },
+        ];
+      } else if (query === WRITTEN_KEYS_QUERY) {
+        rows = (written ?? echo)(query_params ?? {});
+      } else {
+        assert.equal(query, REPAIR_WINDOW_QUERY);
+        rows = (windows[windowCall++] ?? []).map(toExport);
+      }
       return {
         async *stream() {
           yield rows.map((r) => ({
@@ -205,16 +285,20 @@ function fakeReader(windows: ItemRow[][]): ClickHouseQuerier & {
 function fakeWriter(): ClickHouseCommander & {
   commands: string[];
   idBatches: string[][];
+  params: Record<string, unknown>[];
 } {
   const commands: string[] = [];
   const idBatches: string[][] = [];
+  const params: Record<string, unknown>[] = [];
   return {
     commands,
     idBatches,
+    params,
     async command({ query, query_params }) {
       commands.push(query);
       if (query_params?.ids !== undefined) {
         idBatches.push(query_params.ids as string[]);
+        params.push(query_params);
       }
       return {};
     },
@@ -292,6 +376,64 @@ describe('runNestedOffsetRepair', () => {
       }),
       /still need repair/,
     );
+  });
+
+  it("sends each placement's full storage key and root with the insert", async () => {
+    const writer = fakeWriter();
+    await runNestedOffsetRepair({
+      reader: fakeReader([[nested({})], [nested({ rootParentOffset: 2000 })]]),
+      writer,
+      log,
+      options: { ...runOptions, apply: true },
+    });
+    const sent = writer.params[0];
+    assert.deepEqual(sent.heights, [1_500_000]);
+    assert.deepEqual(sent.btis, [7]);
+    assert.deepEqual(sent.ids, [hex(id(9))]);
+    assert.deepEqual(sent.roots, [hex(ROOT)]);
+    assert.deepEqual(sent.parents, [hex(PARENT)]);
+    assert.deepEqual(sent.offsets, [2000]);
+  });
+
+  it('fails when a written key does not carry its planned offset', async () => {
+    await assert.rejects(
+      runNestedOffsetRepair({
+        reader: fakeReader(
+          [[nested({})], [nested({ rootParentOffset: 2000 })]],
+          (params) =>
+            (params.ids as string[]).map((key) => ({
+              id: key,
+              root_parent_offset: 0,
+            })),
+        ),
+        writer: fakeWriter(),
+        log,
+        options: { ...runOptions, apply: true },
+      }),
+      /1 of 1 written keys lack their offset/,
+    );
+  });
+
+  it('optimizes every partition in the range on a retry with nothing to write', async () => {
+    const writer = fakeWriter();
+    const result = await runNestedOffsetRepair({
+      reader: fakeReader([[nested({ rootParentOffset: 2000 })], []]),
+      writer,
+      log,
+      options: {
+        ...runOptions,
+        from: 1_499_000,
+        to: 1_500_999,
+        apply: true,
+      },
+    });
+    assert.equal(result.counts.repair, 0);
+    assert.deepEqual(writer.idBatches, []);
+    assert.deepEqual(writer.commands, [
+      'OPTIMIZE TABLE transactions PARTITION 14 FINAL',
+      'OPTIMIZE TABLE transactions PARTITION 15 FINAL',
+    ]);
+    assert.deepEqual(result.partitionsOptimized, [14, 15]);
   });
 
   it('refuses a window larger than the cap, before writing it', async () => {
