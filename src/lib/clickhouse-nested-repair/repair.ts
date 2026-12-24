@@ -254,12 +254,15 @@ const PLANNED_KEYS = `
 
 /**
  * The latest `root_parent_offset` of each planned storage key: what a
- * write must have left there.
+ * write must have left there. Output aliases must not reuse a column name:
+ * ClickHouse substitutes an alias for the bare column in WHERE and GROUP BY
+ * (prefer_column_name_to_alias=0), so `hex(id) AS id` would compare hex text
+ * with the binary planned ids and match nothing.
  */
 export const WRITTEN_KEYS_QUERY = `
   SELECT
-    hex(id) AS id,
-    argMax(root_parent_offset, inserted_at) AS root_parent_offset
+    hex(id) AS written_id,
+    argMax(root_parent_offset, inserted_at) AS written_root_parent_offset
   FROM transactions
   WHERE height >= {from:UInt32} AND height <= {to:UInt32}
     AND is_data_item
@@ -489,10 +492,13 @@ async function unwrittenKeys(
   for await (const lines of result.stream()) {
     for (const line of lines) {
       const r = line.json<{
-        id: string;
-        root_parent_offset: number | string;
+        written_id: string;
+        written_root_parent_offset: number | string;
       }>();
-      written.set(r.id.toUpperCase(), Number(r.root_parent_offset));
+      written.set(
+        r.written_id.toUpperCase(),
+        Number(r.written_root_parent_offset),
+      );
     }
   }
   return batch.filter((r) => written.get(r.id) !== r.rootParentOffset).length;

@@ -220,8 +220,8 @@ describe('buildRepairInsert', () => {
 function fakeReader(
   windows: RepairRow[][],
   written?: (params: Record<string, unknown>) => {
-    id: string;
-    root_parent_offset: number;
+    written_id: string;
+    written_root_parent_offset: number;
   }[],
 ): ClickHouseQuerier & {
   calls: string[];
@@ -230,8 +230,8 @@ function fakeReader(
   let windowCall = 0;
   const echo = (params: Record<string, unknown>) =>
     (params.ids as string[]).map((key, i) => ({
-      id: key,
-      root_parent_offset: (params.offsets as number[])[i],
+      written_id: key,
+      written_root_parent_offset: (params.offsets as number[])[i],
     }));
   const toExport = (row: RepairRow) => ({
     id: row.id.toString('hex'),
@@ -313,6 +313,27 @@ const runOptions = {
   optimize: true,
   maxRowsPerWindow: 10,
 };
+
+describe('WRITTEN_KEYS_QUERY', () => {
+  it('never aliases an output to a column name its WHERE or GROUP BY uses', () => {
+    // ClickHouse substitutes an output alias for the bare column
+    // (prefer_column_name_to_alias=0): `hex(id) AS id` would compare hex
+    // text with binary planned ids and match nothing.
+    const aliases = [...WRITTEN_KEYS_QUERY.matchAll(/\bAS\s+(\w+)/gi)].map(
+      (m) => m[1],
+    );
+    for (const column of [
+      'id',
+      'height',
+      'block_transaction_index',
+      'is_data_item',
+      'root_parent_offset',
+      'inserted_at',
+    ]) {
+      assert.ok(!aliases.includes(column), `aliased as ${column}`);
+    }
+  });
+});
 
 describe('runNestedOffsetRepair', () => {
   it('writes nothing in a dry run', async () => {
@@ -402,8 +423,8 @@ describe('runNestedOffsetRepair', () => {
           [[nested({})], [nested({ rootParentOffset: 2000 })]],
           (params) =>
             (params.ids as string[]).map((key) => ({
-              id: key,
-              root_parent_offset: 0,
+              written_id: key,
+              written_root_parent_offset: 0,
             })),
         ),
         writer: fakeWriter(),
