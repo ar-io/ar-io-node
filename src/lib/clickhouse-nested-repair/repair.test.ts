@@ -16,6 +16,7 @@ import {
   RepairRow,
   REPAIR_WINDOW_QUERY,
   runNestedOffsetRepair,
+  WRITTEN_KEY_FIELDS,
   WRITTEN_KEYS_QUERY,
 } from './repair.js';
 
@@ -219,10 +220,7 @@ describe('buildRepairInsert', () => {
  */
 function fakeReader(
   windows: RepairRow[][],
-  written?: (params: Record<string, unknown>) => {
-    written_id: string;
-    written_root_parent_offset: number;
-  }[],
+  written?: (params: Record<string, unknown>) => Record<string, unknown>[],
 ): ClickHouseQuerier & {
   calls: string[];
 } {
@@ -230,8 +228,8 @@ function fakeReader(
   let windowCall = 0;
   const echo = (params: Record<string, unknown>) =>
     (params.ids as string[]).map((key, i) => ({
-      written_id: key,
-      written_root_parent_offset: (params.offsets as number[])[i],
+      [WRITTEN_KEY_FIELDS.id]: key,
+      [WRITTEN_KEY_FIELDS.offset]: (params.offsets as number[])[i],
     }));
   const toExport = (row: RepairRow) => ({
     id: row.id.toString('hex'),
@@ -319,9 +317,12 @@ describe('WRITTEN_KEYS_QUERY', () => {
     // ClickHouse substitutes an output alias for the bare column
     // (prefer_column_name_to_alias=0): `hex(id) AS id` would compare hex
     // text with binary planned ids and match nothing.
-    const aliases = [...WRITTEN_KEYS_QUERY.matchAll(/\bAS\s+(\w+)/gi)].map(
-      (m) => m[1],
-    );
+    const aliases = [
+      ...WRITTEN_KEYS_QUERY.matchAll(/\bAS\s+[`"]?(\w+)[`"]?/gi),
+    ].map((m) => m[1]);
+    // The decoder reads exactly the names the query outputs.
+    assert.ok(aliases.includes(WRITTEN_KEY_FIELDS.id));
+    assert.ok(aliases.includes(WRITTEN_KEY_FIELDS.offset));
     for (const column of [
       'id',
       'height',
@@ -423,8 +424,8 @@ describe('runNestedOffsetRepair', () => {
           [[nested({})], [nested({ rootParentOffset: 2000 })]],
           (params) =>
             (params.ids as string[]).map((key) => ({
-              written_id: key,
-              written_root_parent_offset: 0,
+              [WRITTEN_KEY_FIELDS.id]: key,
+              [WRITTEN_KEY_FIELDS.offset]: 0,
             })),
         ),
         writer: fakeWriter(),

@@ -259,10 +259,16 @@ const PLANNED_KEYS = `
  * (prefer_column_name_to_alias=0), so `hex(id) AS id` would compare hex text
  * with the binary planned ids and match nothing.
  */
+/** WRITTEN_KEYS_QUERY's output names, shared with its decoder. */
+export const WRITTEN_KEY_FIELDS = {
+  id: 'written_id',
+  offset: 'written_root_parent_offset',
+} as const;
+
 export const WRITTEN_KEYS_QUERY = `
   SELECT
-    hex(id) AS written_id,
-    argMax(root_parent_offset, inserted_at) AS written_root_parent_offset
+    hex(id) AS ${WRITTEN_KEY_FIELDS.id},
+    argMax(root_parent_offset, inserted_at) AS ${WRITTEN_KEY_FIELDS.offset}
   FROM transactions
   WHERE height >= {from:UInt32} AND height <= {to:UInt32}
     AND is_data_item
@@ -491,14 +497,14 @@ async function unwrittenKeys(
   const written = new Map<string, number>();
   for await (const lines of result.stream()) {
     for (const line of lines) {
-      const r = line.json<{
-        written_id: string;
-        written_root_parent_offset: number | string;
-      }>();
-      written.set(
-        r.written_id.toUpperCase(),
-        Number(r.written_root_parent_offset),
-      );
+      const r = line.json<Record<string, unknown>>();
+      const id = r[WRITTEN_KEY_FIELDS.id];
+      if (typeof id !== 'string') {
+        throw new Error(
+          `Written-keys row lacks ${WRITTEN_KEY_FIELDS.id}: ${Object.keys(r).join(', ')}`,
+        );
+      }
+      written.set(id.toUpperCase(), Number(r[WRITTEN_KEY_FIELDS.offset]));
     }
   }
   return batch.filter((r) => written.get(r.id) !== r.rootParentOffset).length;
