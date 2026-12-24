@@ -288,6 +288,18 @@ case "${COMMAND}" in
     # CLICKHOUSE_URL names the ClickHouse service on the gateway's network.
     join_gateway_network
     ;;
+  clickhouse-repair-nested-offsets)
+    # Needs only the gateway's ClickHouse: its settings passed by name, as
+    # for index-census, and the gateway's network, where CLICKHOUSE_URL points.
+    for name in CLICKHOUSE_URL CLICKHOUSE_USER CLICKHOUSE_PASSWORD; do
+      value="$(setting "${name}")"
+      if [[ -n "${value}" ]]; then
+        export "${name}=${value}"
+        DOCKER_ARGS+=(-e "${name}")
+      fi
+    done
+    join_gateway_network
+    ;;
   backfill-bundles)
     # Reads the gateway's SQLite (core.db and bundles.db) read-only; queues on
     # the gateway over its network with the admin key, passed by name (or
