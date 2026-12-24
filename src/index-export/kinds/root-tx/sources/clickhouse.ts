@@ -55,7 +55,7 @@ export interface ClickHouseQuerier {
   close(): Promise<void>;
 }
 
-interface ExportRow {
+export interface ExportRow {
   id: string;
   parent_id: string;
   root_transaction_id: string;
@@ -294,32 +294,7 @@ export class ClickHouseRecordSource implements RecordSource {
     });
     for await (const batch of result.stream()) {
       for (const line of batch) {
-        const raw = parseLine<ExportRow>(line);
-        const parentParentId = hexId(raw.parent_parent_id);
-        const row: ItemRow = {
-          id: Buffer.from(raw.id, 'hex'),
-          parentId: hexId(raw.parent_id),
-          rootTxId: hexId(raw.root_transaction_id),
-          height: Number(raw.height),
-          isDataItem: true,
-          offset: known(raw.item_offset),
-          dataOffset: known(raw.item_data_offset),
-          size: known(raw.item_size),
-          dataSize: known(raw.item_data_size),
-          rootParentOffset: Number(raw.root_parent_offset),
-          // A parent missing from the join comes back empty.
-          parent:
-            parentParentId === undefined
-              ? undefined
-              : {
-                  parentId: parentParentId,
-                  dataOffset: known(raw.parent_data_offset),
-                  dataSize: known(raw.parent_data_size),
-                  rootParentOffset: Number(raw.parent_root_parent_offset),
-                },
-        };
-        // Without a payload offset the item can't be placed.
-        if (row.dataOffset === undefined) row.offset = undefined;
+        const row = exportRowToItemRow(parseLine<ExportRow>(line));
         const record = toBandRecord(row, this.name, this.stats);
         if (record !== undefined) yield record;
       }
@@ -358,6 +333,39 @@ export class ClickHouseRecordSource implements RecordSource {
   async close(): Promise<void> {
     await this.client.close();
   }
+}
+
+/**
+ * One row of {@link CLICKHOUSE_WINDOW_QUERY} as an {@link ItemRow}: the
+ * item's latest version and its parent bundle's, as `placePayload` reads them.
+ */
+export function exportRowToItemRow(raw: ExportRow): ItemRow {
+  const parentParentId = hexId(raw.parent_parent_id);
+  const row: ItemRow = {
+    id: Buffer.from(raw.id, 'hex'),
+    parentId: hexId(raw.parent_id),
+    rootTxId: hexId(raw.root_transaction_id),
+    height: Number(raw.height),
+    isDataItem: true,
+    offset: known(raw.item_offset),
+    dataOffset: known(raw.item_data_offset),
+    size: known(raw.item_size),
+    dataSize: known(raw.item_data_size),
+    rootParentOffset: Number(raw.root_parent_offset),
+    // A parent missing from the join comes back empty.
+    parent:
+      parentParentId === undefined
+        ? undefined
+        : {
+            parentId: parentParentId,
+            dataOffset: known(raw.parent_data_offset),
+            dataSize: known(raw.parent_data_size),
+            rootParentOffset: Number(raw.parent_root_parent_offset),
+          },
+  };
+  // Without a payload offset the item can't be placed.
+  if (row.dataOffset === undefined) row.offset = undefined;
+  return row;
 }
 
 /** A response cut short by a server error carries the error text in place of a row. */

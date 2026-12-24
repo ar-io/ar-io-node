@@ -374,6 +374,31 @@ export const optionMap = {
     description:
       'Write each short root as a TSV line (root, height, expected, held_under_root, listed, here, elsewhere, expired, missing, class); the roots of class missing are the ones to re-queue',
   },
+  repairFrom: {
+    alias: '--from <height>',
+    description: 'Lowest height to repair (required)',
+  },
+  repairTo: {
+    alias: '--to <height>',
+    description: 'Highest height to repair (required)',
+  },
+  repairApply: {
+    alias: '--apply',
+    description:
+      'Write the repair. Without it the command only counts what it would rewrite',
+    default: false,
+  },
+  repairOptimize: {
+    alias: '--optimize',
+    description:
+      'With --apply, merge each touched partition (OPTIMIZE ... FINAL) afterwards, so readers without FINAL stop seeing the old rows',
+    default: false,
+  },
+  repairMaxRowsPerWindow: {
+    alias: '--max-rows-per-window <rows>',
+    description:
+      'Refuse to write a 1,000-block window that would rewrite more rows than this (default 200000)',
+  },
   bucket: {
     alias: '--bucket <blocks>',
     description: 'Height bucket for missingByHeight (default 100000)',
@@ -689,6 +714,14 @@ export const indexCensusOptions: CommanderOption[] = [
   optionMap.censusOutput,
   optionMap.force,
   optionMap.bucket,
+];
+
+export const clickhouseRepairNestedOffsetsOptions: CommanderOption[] = [
+  optionMap.repairFrom,
+  optionMap.repairTo,
+  optionMap.repairApply,
+  optionMap.repairOptimize,
+  optionMap.repairMaxRowsPerWindow,
 ];
 
 export const backfillBundlesOptions: CommanderOption[] = [
