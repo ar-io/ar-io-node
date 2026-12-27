@@ -26,9 +26,11 @@ import {
   indexBandVerifyOptions,
   indexCensusOptions,
   backfillBundlesOptions,
+  clickhouseRepairNestedOffsetsOptions,
 } from './options.js';
 import { passthroughArgs, runSdkCli, sdkCli } from './passthrough.js';
 import type {
+  ClickHouseRepairNestedOffsetsCLIOptions,
   IndexBandBuildCLIOptions,
   IndexBandExportCLIOptions,
   IndexL1ImportCLIOptions,
@@ -63,6 +65,8 @@ const indexCensusCommands = async () =>
   import('./commands/indexCensusCommands.js');
 const backfillBundlesCommands = async () =>
   import('./commands/backfillBundlesCommands.js');
+const clickhouseRepairNestedOffsetsCommands = async () =>
+  import('./commands/clickhouseRepairNestedOffsetsCommands.js');
 
 const sdk = sdkCli();
 
@@ -334,6 +338,37 @@ makeCommand<IndexCensusCLIOptions>({
     'transactions), or missing (never imported; re-queue the bundle with',
     'POST /ar-io/admin/queue-bundle). Needs the transaction_ids table',
     'backfilled. Run again with --roots on the re-queued roots to verify.',
+    CONTRACT,
+  ].join('\n'),
+);
+
+makeCommand<ClickHouseRepairNestedOffsetsCLIOptions>({
+  name: 'clickhouse-repair-nested-offsets',
+  description:
+    "Give nested data items unbundled before #907 was fixed the root_parent_offset their relative offsets need, in this gateway's ClickHouse",
+  options: clickhouseRepairNestedOffsetsOptions,
+  action: async (options) =>
+    (
+      await clickhouseRepairNestedOffsetsCommands()
+    ).clickhouseRepairNestedOffsetsCLICommand(options, {
+      log: createCliLogger({ debug: options.debug === true }),
+    }),
+}).addHelpText(
+  'after',
+  [
+    '',
+    'Example (count first, then write and merge):',
+    '  ar-io-node clickhouse-repair-nested-offsets --from 1500000 --to 1599999',
+    '  ar-io-node clickhouse-repair-nested-offsets --from 1500000 --to 1599999 \\',
+    '    --apply --optimize',
+    '',
+    'Uses CLICKHOUSE_URL, CLICKHOUSE_USER and CLICKHOUSE_PASSWORD. Rewrites only',
+    'the items the root-TX export already repairs (placePayload, class',
+    "'repaired'): nested one level, root_parent_offset 0, offsets relative to",
+    "the parent's payload. Inserts each one's latest version with the parent's",
+    'data_offset as root_parent_offset and a newer inserted_at (skip indexes',
+    'stay intact), plans the window again, and fails if anything is left.',
+    '--optimize then merges each touched partition. Idempotent.',
     CONTRACT,
   ].join('\n'),
 );

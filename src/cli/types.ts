@@ -190,6 +190,15 @@ export interface IndexCensusCLIOptions extends GlobalCLIOptions {
   bucket?: string;
 }
 
+export interface ClickHouseRepairNestedOffsetsCLIOptions
+  extends GlobalCLIOptions {
+  from?: string;
+  to?: string;
+  apply?: boolean;
+  optimize?: boolean;
+  maxRowsPerWindow?: string;
+}
+
 export interface BackfillBundlesCLIOptions extends GlobalCLIOptions {
   from?: string;
   to?: string;
